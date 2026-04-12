@@ -120,13 +120,13 @@ def _quad_sky_centroid(
 class IndexConfig:
     """Configuration for the sky index builder."""
 
-    tile_spacing_deg: float = 10.0      # spacing between tile centers
-    tile_fov_deg: float = 16.0          # FOV used to project stars per tile
+    tile_spacing_deg: float = 5.0       # spacing between tile centers
+    tile_fov_scales: tuple[float, ...] = (12.0, 25.0, 50.0, 75.0)  # FOVs per tile center
     tile_width: int = 1280              # image dimensions for projection
     tile_height: int = 960
     mag_limit: float = 6.5             # limiting magnitude for catalog stars
     top_n: int = 15                    # brightest N stars per tile for quads
-    max_quads_per_tile: int = 500      # cap quads per tile to limit index size
+    max_quads_per_tile: int | None = None  # None = enumerate all C(top_n, 4)
     checkpoint_path: str = "quad_embedder.pt"
     output_prefix: str = "sky_index"   # output file prefix
     embed_dim: int = 32
@@ -163,9 +163,11 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
 
     # Generate tile centers
     tiles = generate_tile_centers(spacing_deg=config.tile_spacing_deg)
-    print(f"  {len(tiles)} tile centers (spacing={config.tile_spacing_deg}°)")
+    fov_scales = config.tile_fov_scales
+    n_jobs = len(tiles) * len(fov_scales)
+    print(f"  {len(tiles)} tile centers × {len(fov_scales)} FOV scales ({', '.join(f'{f}°' for f in fov_scales)}) = {n_jobs} projections")
 
-    # Enumerate quads from each tile
+    # Enumerate quads from each tile at each FOV scale
     all_features = []    # list of (Q, 24) arrays
     all_hip_ids = []     # list of (Q, 4) arrays
     all_tile_ids = []    # list of (Q,) arrays
@@ -177,57 +179,57 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
     rng = np.random.default_rng(42)
 
     t0 = time.time()
+    job = 0
     for tile_idx, (ra, dec) in enumerate(tiles):
-        # Project catalog stars onto local tangent plane at this tile center
-        params = camera.CameraParams(
-            ra_rad=ra,
-            dec_rad=dec,
-            roll_rad=0.0,       # roll doesn't matter — canonicalization is invariant
-            fov_deg=config.tile_fov_deg,
-            width=config.tile_width,
-            height=config.tile_height,
-            k1=0.0, k2=0.0,    # no distortion for catalog projection
-        )
-        stars = camera.project_stars(
-            catalog, params, mag_limit=config.mag_limit, jitter_px=0.0,
-        )
-
-        if len(stars) < 4:
-            continue
-
-        features, _, hip_ids = quads.extract_features_batch(
-            stars, top_n=config.top_n, max_quads=config.max_quads_per_tile, rng=rng,
-        )
-
-        if len(features) == 0:
-            continue
-
-        # Filter quads with missing HIP IDs (can't match without them)
-        valid = np.all(hip_ids >= 0, axis=1)
-        features = features[valid]
-        hip_ids = hip_ids[valid]
-
-        if len(features) == 0:
-            continue
-
-        # Compute sky centroids for each quad
-        ra_arr = np.empty(len(features), dtype=np.float32)
-        dec_arr = np.empty(len(features), dtype=np.float32)
-        for i in range(len(features)):
-            ra_arr[i], dec_arr[i] = _quad_sky_centroid(
-                hip_ids[i], hip_to_idx, catalog.stars,
+        for fov_deg in fov_scales:
+            job += 1
+            params = camera.CameraParams(
+                ra_rad=ra,
+                dec_rad=dec,
+                roll_rad=0.0,
+                fov_deg=fov_deg,
+                width=config.tile_width,
+                height=config.tile_height,
+                k1=0.0, k2=0.0,
+            )
+            stars = camera.project_stars(
+                catalog, params, mag_limit=config.mag_limit, jitter_px=0.0,
             )
 
-        all_features.append(features)
-        all_hip_ids.append(hip_ids)
-        all_tile_ids.append(np.full(len(features), tile_idx, dtype=np.int32))
-        all_ra.append(ra_arr)
-        all_dec.append(dec_arr)
+            if len(stars) < 4:
+                continue
 
-        total_quads += len(features)
-        tiles_with_quads += 1
+            features, _, hip_ids = quads.extract_features_batch(
+                stars, top_n=config.top_n, max_quads=config.max_quads_per_tile, rng=rng,
+            )
 
-        # Progress
+            if len(features) == 0:
+                continue
+
+            valid = np.all(hip_ids >= 0, axis=1)
+            features = features[valid]
+            hip_ids = hip_ids[valid]
+
+            if len(features) == 0:
+                continue
+
+            ra_arr = np.empty(len(features), dtype=np.float32)
+            dec_arr = np.empty(len(features), dtype=np.float32)
+            for i in range(len(features)):
+                ra_arr[i], dec_arr[i] = _quad_sky_centroid(
+                    hip_ids[i], hip_to_idx, catalog.stars,
+                )
+
+            all_features.append(features)
+            all_hip_ids.append(hip_ids)
+            all_tile_ids.append(np.full(len(features), tile_idx, dtype=np.int32))
+            all_ra.append(ra_arr)
+            all_dec.append(dec_arr)
+
+            total_quads += len(features)
+            tiles_with_quads += 1
+
+        # Progress per tile (covers all FOV scales)
         if (tile_idx + 1) % 100 == 0 or tile_idx == len(tiles) - 1:
             elapsed = time.time() - t0
             print(
@@ -237,7 +239,7 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
             )
 
     enum_time = time.time() - t0
-    print(f"\nEnumeration done: {total_quads:,} quads from {tiles_with_quads} tiles in {enum_time:.1f}s")
+    print(f"\nEnumeration done: {total_quads:,} quads from {tiles_with_quads} tile/scale combos in {enum_time:.1f}s")
 
     if total_quads == 0:
         raise RuntimeError("No quads generated — check mag_limit and tile_fov_deg")
@@ -289,11 +291,25 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
     norms = np.linalg.norm(embeddings, axis=1)
     print(f"  Embedding norms: mean={norms.mean():.4f} std={norms.std():.6f}")
 
-    # Build FAISS index (IndexFlatIP = exact inner product = cosine similarity for L2-normed vectors)
+    # Build FAISS index
+    # For small indexes (<500k), use flat (exact) search.
+    # For larger ones, use IVF for speed with minimal accuracy loss.
+    n_vectors = len(embeddings)
     print("\nBuilding FAISS index...")
-    index = faiss.IndexFlatIP(config.embed_dim)
-    index.add(embeddings)
-    print(f"  Index size: {index.ntotal:,} vectors, {config.embed_dim}-dim")
+
+    if n_vectors < 20_000_000:
+        index = faiss.IndexFlatIP(config.embed_dim)
+        index.add(embeddings)
+        print(f"  IndexFlatIP: {index.ntotal:,} vectors, {config.embed_dim}-dim (exact search)")
+    else:
+        n_cells = min(int(math.sqrt(n_vectors)), 4096)
+        quantizer = faiss.IndexFlatIP(config.embed_dim)
+        index = faiss.IndexIVFFlat(quantizer, config.embed_dim, n_cells, faiss.METRIC_INNER_PRODUCT)
+        index.train(embeddings)
+        index.add(embeddings)
+        index.nprobe = max(32, n_cells // 4)
+        print(f"  IndexIVFFlat: {index.ntotal:,} vectors, {config.embed_dim}-dim, "
+              f"{n_cells} cells, nprobe={index.nprobe}")
 
     # Save
     faiss_path = Path(f"{config.output_prefix}.faiss")
@@ -396,12 +412,12 @@ def main():
         help="Output file prefix (default: sky_index → sky_index.faiss + sky_index.npz)",
     )
     parser.add_argument(
-        "--spacing", type=float, default=10.0,
-        help="Tile spacing in degrees (default: 10.0)",
+        "--spacing", type=float, default=5.0,
+        help="Tile spacing in degrees (default: 5.0)",
     )
     parser.add_argument(
-        "--fov", type=float, default=16.0,
-        help="Tile FOV in degrees (default: 16.0 — should be > spacing for overlap)",
+        "--fov-scales", type=float, nargs="+", default=[12.0, 25.0, 50.0, 75.0],
+        help="FOV scales per tile center in degrees (default: 12 25 50 75)",
     )
     parser.add_argument(
         "--mag-limit", type=float, default=6.5,
@@ -412,8 +428,8 @@ def main():
         help="Use N brightest stars per tile for quad generation (default: 15)",
     )
     parser.add_argument(
-        "--max-quads", type=int, default=500,
-        help="Max quads per tile (default: 500)",
+        "--max-quads", type=int, default=None,
+        help="Max quads per tile (default: None = all C(top_n, 4))",
     )
     parser.add_argument(
         "--device", default="auto",
@@ -428,7 +444,7 @@ def main():
 
     config = IndexConfig(
         tile_spacing_deg=args.spacing,
-        tile_fov_deg=args.fov,
+        tile_fov_scales=tuple(args.fov_scales),
         mag_limit=args.mag_limit,
         top_n=args.top_n,
         max_quads_per_tile=args.max_quads,

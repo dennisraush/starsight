@@ -33,10 +33,24 @@ from . import parse, camera, quads
 # ---------------------------------------------------------------------------
 
 class QuadEmbedder(nn.Module):
-    """Small MLP that maps a 24-dim quad feature vector to a 32-dim embedding."""
+    """Small MLP that maps a 24-dim quad feature vector to a 32-dim embedding.
 
-    def __init__(self, input_dim: int = 24, embed_dim: int = 32, hidden: int = 128):
+    During training, applies input noise (Gaussian + dropout) for regularization.
+    This teaches the model to be robust to centroid jitter and photometry errors.
+    At eval/inference time, noise is disabled automatically.
+    """
+
+    def __init__(
+        self,
+        input_dim: int = 24,
+        embed_dim: int = 32,
+        hidden: int = 128,
+        input_dropout: float = 0.1,
+        input_noise_std: float = 0.05,
+    ):
         super().__init__()
+        self.input_dropout = nn.Dropout(p=input_dropout)
+        self.input_noise_std = input_noise_std
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden),
             nn.BatchNorm1d(hidden),
@@ -52,6 +66,12 @@ class QuadEmbedder(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass. Returns L2-normalized embeddings."""
+        if self.training:
+            # Gaussian noise on input features
+            if self.input_noise_std > 0:
+                x = x + torch.randn_like(x) * self.input_noise_std
+            # Dropout on input features
+            x = self.input_dropout(x)
         return F.normalize(self.net(x), dim=-1)
 
 
@@ -63,6 +83,7 @@ def nt_xent_loss(
     z_a: torch.Tensor,
     z_b: torch.Tensor,
     temperature: float = 0.07,
+    hard_negative_fraction: float = 0.0,
 ) -> torch.Tensor:
     """NT-Xent (Normalized Temperature-scaled Cross Entropy) loss.
 
@@ -71,6 +92,11 @@ def nt_xent_loss(
     All other pairs are negatives.
 
     The loss symmetrically scores both (a→b) and (b→a) directions.
+
+    When hard_negative_fraction > 0, uses hard negative mining: upweights
+    the most confusable negatives (highest similarity) by masking out the
+    easiest fraction of negatives. This forces the model to learn finer
+    geometric distinctions once trivial negatives are solved.
     """
     N = z_a.size(0)
     if N == 0:
@@ -83,8 +109,36 @@ def nt_xent_loss(
     sim = z @ z.T / temperature  # (2N, 2N)
 
     # Mask out self-similarity (diagonal)
-    mask = ~torch.eye(2 * N, dtype=torch.bool, device=z.device)
-    sim = sim.masked_fill(~mask, -1e9)
+    self_mask = torch.eye(2 * N, dtype=torch.bool, device=z.device)
+    sim = sim.masked_fill(self_mask, -1e9)
+
+    # Hard negative mining: suppress the easiest negatives so the loss
+    # focuses on the hardest (most confusable) ones.
+    if hard_negative_fraction > 0 and N > 4:
+        # Build positive-pair mask: (i, N+i) and (N+i, i) are positive pairs
+        pos_mask = torch.zeros(2 * N, 2 * N, dtype=torch.bool, device=z.device)
+        idx = torch.arange(N, device=z.device)
+        pos_mask[idx, idx + N] = True
+        pos_mask[idx + N, idx] = True
+
+        # For each row, among negatives (not self, not positive), find the
+        # threshold to keep only the hardest fraction
+        neg_mask = ~self_mask & ~pos_mask  # (2N, 2N) True where negative
+        neg_sims = sim.detach().clone()
+        neg_sims[~neg_mask] = -1e9  # ignore non-negatives
+
+        # Number of negatives to keep per row (the hardest ones)
+        n_neg = int(neg_mask[0].sum().item())
+        n_keep = max(2, int(n_neg * (1 - hard_negative_fraction)))
+
+        # Get the threshold: kth largest negative similarity per row
+        # We want to suppress negatives BELOW this threshold
+        topk_vals, _ = neg_sims.topk(n_keep, dim=1)
+        threshold = topk_vals[:, -1:]  # (2N, 1) — the cutoff value
+
+        # Suppress easy negatives (below threshold) by setting to -1e9
+        easy = neg_mask & (sim < threshold)
+        sim = sim.masked_fill(easy, -1e9)
 
     # For each anchor z_a[i] (row i), the positive is z_b[i] (row N+i)
     # For each anchor z_b[i] (row N+i), the positive is z_a[i] (row i)
@@ -100,45 +154,107 @@ def nt_xent_loss(
 # Scene pair generation (standalone function for multiprocessing)
 # ---------------------------------------------------------------------------
 
+def _apply_magnitude_noise(
+    stars: list[camera.ProjectedStar],
+    mag_sigma: float,
+    rng: np.random.Generator,
+) -> list[camera.ProjectedStar]:
+    """Add Gaussian noise to star magnitudes to simulate photometry errors."""
+    if mag_sigma <= 0:
+        return stars
+    noisy = []
+    for s in stars:
+        noisy.append(camera.ProjectedStar(
+            x=s.x, y=s.y,
+            mag=s.mag + rng.normal(0, mag_sigma),
+            hyg_id=s.hyg_id, hip=s.hip,
+        ))
+    return noisy
+
+
+def _reflect_features(feats: np.ndarray) -> np.ndarray:
+    """Reflect quad features: negate y-coordinates in canonical frame.
+
+    This mirrors the quad across the x-axis. The canonicalization puts the
+    brightest star on +x, so reflection flips y-coords of all 4 stars and
+    reverses the sign of certain pairwise distances.
+
+    Feature layout: [0:8] = 4×(x,y), [8:12] = mags, [12:18] = pw_dist, [18:24] = pw_mag_diff
+    Only the y-coordinates (indices 1,3,5,7) need negation.
+    """
+    reflected = feats.copy()
+    reflected[1] = -reflected[1]  # star 0 y
+    reflected[3] = -reflected[3]  # star 1 y
+    reflected[5] = -reflected[5]  # star 2 y
+    reflected[7] = -reflected[7]  # star 3 y
+    return reflected
+
+
 def _generate_scene_pairs(
     catalog: parse.StarCatalog,
     top_n: int,
     fov_range: tuple[float, float],
     rng: np.random.Generator,
+    mag_noise: float = 0.3,
+    max_jitter_px: float = 5.0,
+    distortion_scale: float = 1.0,
+    reflect_prob: float = 0.3,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """Generate matched quad feature pairs from two views of the same sky.
 
     Uses project_scene() (no rendering) and extract_features_batch()
     (vectorized) for speed. Matches quads by sorted HIP-ID tuple across
     views, so every returned pair is a genuine positive.
+
+    Augmentation improvements over baseline:
+    - Full roll range (0°–360°) for View B
+    - Stronger distortion (scaled by distortion_scale)
+    - Larger positional jitter (up to max_jitter_px)
+    - Magnitude noise (±mag_noise) to simulate photometry errors
+    - Reflection augmentation (reflect_prob chance of mirroring View B)
     """
     params_a = camera.random_params(rng=rng, fov_range=fov_range, distortion=True)
     result_a = camera.project_scene(catalog, params=params_a, jitter_px=1.0, rng=rng)
 
+    # Apply magnitude noise to View A
+    stars_a = _apply_magnitude_noise(result_a.stars, mag_noise * 0.5, rng)
+
     feats_a, _, hips_a = quads.extract_features_batch(
-        result_a.stars, top_n=top_n,
+        stars_a, top_n=top_n,
     )
     if len(feats_a) < 2:
         return []
 
-    # View B: same pointing, different roll / FOV / distortion / jitter
-    roll_offset = rng.uniform(math.radians(10), math.radians(350))
+    # View B: same pointing, fully random roll, wider augmentation
+    roll_b = rng.uniform(0, 2 * math.pi)  # full roll range
+    fov_scale = rng.uniform(0.8, 1.2)
+
+    # Stronger distortion — scale with FOV for realism (wide FOV = more distortion)
+    fov_strength = params_a.fov_deg / 90.0
+    k1_sigma = 0.08 * fov_strength * distortion_scale
+    k2_sigma = 0.015 * fov_strength * distortion_scale
+
     params_b = camera.CameraParams(
         ra_rad=params_a.ra_rad,
         dec_rad=params_a.dec_rad,
-        roll_rad=params_a.roll_rad + roll_offset,
-        fov_deg=params_a.fov_deg * rng.uniform(0.85, 1.15),
+        roll_rad=roll_b,
+        fov_deg=params_a.fov_deg * fov_scale,
         width=params_a.width,
         height=params_a.height,
-        k1=rng.normal(0, 0.03),
-        k2=rng.normal(0, 0.005),
+        k1=rng.normal(0, k1_sigma),
+        k2=rng.normal(0, k2_sigma),
     )
+    jitter_b = rng.uniform(0.5, max_jitter_px)
     result_b = camera.project_scene(
         catalog, params=params_b, mag_limit=result_a.mag_limit,
-        jitter_px=rng.uniform(0.5, 3.0), rng=rng,
+        jitter_px=jitter_b, rng=rng,
     )
+
+    # Apply magnitude noise to View B
+    stars_b = _apply_magnitude_noise(result_b.stars, mag_noise, rng)
+
     feats_b, _, hips_b = quads.extract_features_batch(
-        result_b.stars, top_n=top_n,
+        stars_b, top_n=top_n,
     )
     if len(feats_b) < 2:
         return []
@@ -152,6 +268,9 @@ def _generate_scene_pairs(
         key = tuple(sorted(row.tolist()))
         b_lut[key] = i
 
+    # Decide if this scene uses reflection augmentation
+    do_reflect = rng.random() < reflect_prob
+
     pairs = []
     for i in range(len(hips_a)):
         row = hips_a[i]
@@ -159,7 +278,10 @@ def _generate_scene_pairs(
             continue
         key = tuple(sorted(row.tolist()))
         if key in b_lut:
-            pairs.append((feats_a[i], feats_b[b_lut[key]]))
+            feat_b = feats_b[b_lut[key]]
+            if do_reflect:
+                feat_b = _reflect_features(feat_b)
+            pairs.append((feats_a[i], feat_b))
 
     return pairs
 
@@ -191,12 +313,20 @@ class QuadPairDataset(Dataset):
         fov_range: tuple[float, float] = (5.0, 90.0),
         seed: int | None = None,
         n_workers: int = 0,
+        mag_noise: float = 0.3,
+        max_jitter_px: float = 5.0,
+        distortion_scale: float = 1.5,
+        reflect_prob: float = 0.3,
     ):
         self.catalog = catalog
         self.pairs_per_epoch = pairs_per_epoch
         self.top_n = top_n
         self.fov_range = fov_range
         self.seed = seed
+        self.mag_noise = mag_noise
+        self.max_jitter_px = max_jitter_px
+        self.distortion_scale = distortion_scale
+        self.reflect_prob = reflect_prob
         self._prebuild(seed, n_workers)
 
     def _prebuild(self, seed: int | None, n_workers: int) -> None:
@@ -217,6 +347,10 @@ class QuadPairDataset(Dataset):
             scenes += 1
             scene_pairs = _generate_scene_pairs(
                 self.catalog, self.top_n, self.fov_range, rng,
+                mag_noise=self.mag_noise,
+                max_jitter_px=self.max_jitter_px,
+                distortion_scale=self.distortion_scale,
+                reflect_prob=self.reflect_prob,
             )
             pairs.extend(scene_pairs)
 
@@ -236,6 +370,13 @@ class QuadPairDataset(Dataset):
         pairs: list[tuple[np.ndarray, np.ndarray]] = []
         max_batches = self.pairs_per_epoch * 5
 
+        aug_kwargs = dict(
+            mag_noise=self.mag_noise,
+            max_jitter_px=self.max_jitter_px,
+            distortion_scale=self.distortion_scale,
+            reflect_prob=self.reflect_prob,
+        )
+
         with ProcessPoolExecutor(max_workers=n_workers) as pool:
             # Submit initial wave
             futures = {}
@@ -244,7 +385,7 @@ class QuadPairDataset(Dataset):
                 f = pool.submit(
                     _worker_generate_pairs,
                     self.catalog, self.top_n, self.fov_range,
-                    child_seed, batch_size,
+                    child_seed, batch_size, aug_kwargs,
                 )
                 futures[f] = True
                 n_batches += 1
@@ -262,7 +403,7 @@ class QuadPairDataset(Dataset):
                     new_f = pool.submit(
                         _worker_generate_pairs,
                         self.catalog, self.top_n, self.fov_range,
-                        child_seed, batch_size,
+                        child_seed, batch_size, aug_kwargs,
                     )
                     futures[new_f] = True
                     n_batches += 1
@@ -287,13 +428,15 @@ def _worker_generate_pairs(
     fov_range: tuple[float, float],
     seed: int,
     n_scenes: int,
+    aug_kwargs: dict | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """Worker function for parallel pair generation."""
     rng = np.random.default_rng(seed)
+    aug_kwargs = aug_kwargs or {}
     all_pairs = []
     for _ in range(n_scenes):
         all_pairs.extend(
-            _generate_scene_pairs(catalog, top_n, fov_range, rng)
+            _generate_scene_pairs(catalog, top_n, fov_range, rng, **aug_kwargs)
         )
     return all_pairs
 
@@ -304,18 +447,59 @@ def _worker_generate_pairs(
 
 @dataclass
 class TrainConfig:
-    pairs_per_epoch: int = 20000
-    batch_size: int = 512
+    pairs_per_epoch: int = 50000
+    batch_size: int = 2048
     epochs: int = 30
     lr: float = 1e-3
-    temperature: float = 0.07
+    # Temperature annealing: start at temp_start, linearly anneal to temp_end
+    # over the full training run. Higher temp early = coarse structure,
+    # lower temp late = sharp decision boundaries on hard cases.
+    temperature: float = 0.07           # used only if temp_start is None
+    temp_start: float | None = 0.15     # starting temperature (None = fixed)
+    temp_end: float | None = 0.04       # ending temperature
+    # Hard negative mining: fraction of easiest negatives to suppress.
+    # 0.0 = standard NT-Xent, 0.5 = keep only hardest 50% of negatives.
+    # Ramps from 0 to this value over training to avoid early instability.
+    hard_negative_fraction: float = 0.5
     top_n: int = 15
     fov_range: tuple[float, float] = (5.0, 90.0)
     embed_dim: int = 32
     hidden_dim: int = 128
+    # Input noise/dropout for regularization
+    input_dropout: float = 0.1
+    input_noise_std: float = 0.05
+    # Augmentation params
+    mag_noise: float = 0.3              # magnitude noise std (±0.3 mag)
+    max_jitter_px: float = 5.0          # max positional jitter in View B
+    distortion_scale: float = 1.5       # multiplier on distortion strength
+    reflect_prob: float = 0.3           # probability of reflection augmentation
     seed: int = 0
     device: str = "auto"
     n_workers: int = 0
+
+
+def _get_temperature(config: TrainConfig, epoch: int) -> float:
+    """Compute temperature for this epoch with optional annealing."""
+    if config.temp_start is not None and config.temp_end is not None:
+        progress = epoch / max(config.epochs - 1, 1)
+        return config.temp_start + (config.temp_end - config.temp_start) * progress
+    return config.temperature
+
+
+def _get_hard_neg_fraction(config: TrainConfig, epoch: int) -> float:
+    """Ramp hard negative fraction from 0 to target over training.
+
+    Starts at 0 for the first ~20% of training to let the model build
+    coarse structure, then linearly ramps to the configured fraction.
+    """
+    if config.hard_negative_fraction <= 0:
+        return 0.0
+    warmup_end = 0.2  # start ramping after 20% of training
+    progress = epoch / max(config.epochs - 1, 1)
+    if progress < warmup_end:
+        return 0.0
+    ramp = (progress - warmup_end) / (1.0 - warmup_end)
+    return config.hard_negative_fraction * ramp
 
 
 def train(catalog: parse.StarCatalog, config: TrainConfig | None = None) -> QuadEmbedder:
@@ -333,15 +517,24 @@ def train(catalog: parse.StarCatalog, config: TrainConfig | None = None) -> Quad
 
     model = QuadEmbedder(
         input_dim=24, embed_dim=config.embed_dim, hidden=config.hidden_dim,
+        input_dropout=config.input_dropout,
+        input_noise_std=config.input_noise_std,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.epochs)
 
     param_count = sum(p.numel() for p in model.parameters())
     print(f"Model parameters: {param_count:,}")
+    if config.temp_start is not None:
+        print(f"Temperature annealing: {config.temp_start:.3f} → {config.temp_end:.3f}")
+    if config.hard_negative_fraction > 0:
+        print(f"Hard negative mining: ramp to {config.hard_negative_fraction:.0%} suppression")
 
     for epoch in range(config.epochs):
         t0 = time.time()
+
+        temp = _get_temperature(config, epoch)
+        hn_frac = _get_hard_neg_fraction(config, epoch)
 
         # Rebuild dataset each epoch with a new seed for fresh pairs
         dataset = QuadPairDataset(
@@ -351,6 +544,10 @@ def train(catalog: parse.StarCatalog, config: TrainConfig | None = None) -> Quad
             fov_range=config.fov_range,
             seed=config.seed + epoch,
             n_workers=config.n_workers,
+            mag_noise=config.mag_noise,
+            max_jitter_px=config.max_jitter_px,
+            distortion_scale=config.distortion_scale,
+            reflect_prob=config.reflect_prob,
         )
         loader = DataLoader(
             dataset, batch_size=config.batch_size, shuffle=True,
@@ -369,7 +566,11 @@ def train(catalog: parse.StarCatalog, config: TrainConfig | None = None) -> Quad
             z_a = model(batch_a)
             z_b = model(batch_b)
 
-            loss = nt_xent_loss(z_a, z_b, temperature=config.temperature)
+            loss = nt_xent_loss(
+                z_a, z_b,
+                temperature=temp,
+                hard_negative_fraction=hn_frac,
+            )
 
             optimizer.zero_grad()
             loss.backward()
@@ -386,6 +587,7 @@ def train(catalog: parse.StarCatalog, config: TrainConfig | None = None) -> Quad
             f"  Epoch {epoch + 1:3d}/{config.epochs} | "
             f"loss={avg_loss:.4f} | "
             f"pairs={len(dataset):,} | "
+            f"τ={temp:.3f} hn={hn_frac:.2f} | "
             f"data={data_time:.1f}s train={elapsed - data_time:.1f}s | "
             f"lr={scheduler.get_last_lr()[0]:.2e}"
         )
@@ -493,10 +695,10 @@ if __name__ == "__main__":
     catalog = parse.load()
     print(f"  {catalog.count:,} stars")
 
-    # Small debug training run
+    # Small debug training run (reduced from full defaults for quick iteration)
     config = TrainConfig(
-        pairs_per_epoch=5000,
-        batch_size=256,
+        pairs_per_epoch=10000,
+        batch_size=512,
         epochs=10,
         seed=42,
     )

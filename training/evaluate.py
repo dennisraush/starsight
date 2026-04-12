@@ -7,6 +7,10 @@ Generates a set of debug images and plots for inspecting model quality:
 3. Retrieval accuracy (recall@k)
 4. Failure gallery (worst positive pairs — where does it struggle?)
 5. 2D embedding projection (PCA) colored by sky region
+6. Per-FOV-band analysis (breakdown by FOV range)
+7. Distortion stress test (heavy barrel/pincushion distortion)
+8. Reflection invariance test (mirror a quad, check embedding distance)
+9. Hard negative discrimination (nearby sky regions with similar quads)
 
 Run:
     python -m training.evaluate [model_checkpoint.pt]
@@ -567,6 +571,573 @@ def embedding_pca(
 
 
 # ---------------------------------------------------------------------------
+# 6. Per-FOV-band analysis
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def per_fov_analysis(
+    model: QuadEmbedder,
+    catalog: parse.StarCatalog,
+    fov_bands: tuple[tuple[float, float], ...] = (
+        (5.0, 15.0), (15.0, 35.0), (35.0, 60.0), (60.0, 90.0),
+    ),
+    n_scenes_per_band: int = 50,
+    seed: int = 600,
+) -> dict:
+    """Evaluate embedding quality broken down by FOV range.
+
+    This reveals if the model struggles more at specific FOV ranges
+    (e.g., wide FOV with distortion, narrow FOV with few stars).
+    """
+    rng = np.random.default_rng(seed)
+    model.eval()
+
+    band_results = {}
+
+    for fov_lo, fov_hi in fov_bands:
+        pos_dists = []
+        neg_dists = []
+        all_emb = []
+
+        for _ in range(n_scenes_per_band):
+            params_a = camera.random_params(
+                rng=rng, fov_range=(fov_lo, fov_hi), distortion=True,
+            )
+            result_a = camera.project_scene(
+                catalog, params=params_a, jitter_px=1.0, rng=rng,
+            )
+            feats_a, _, hip_a = quads.extract_features_batch(
+                result_a.stars, top_n=15,
+            )
+            if len(feats_a) < 2:
+                continue
+
+            params_b = _make_second_view(params_a, result_a.mag_limit, rng)
+            result_b = camera.project_scene(
+                catalog, params=params_b, mag_limit=result_a.mag_limit,
+                jitter_px=rng.uniform(0.5, 3.0), rng=rng,
+            )
+            feats_b, _, hip_b = quads.extract_features_batch(
+                result_b.stars, top_n=15,
+            )
+            if len(feats_b) < 2:
+                continue
+
+            emb_a = _embed_batch(model, feats_a)
+            emb_b = _embed_batch(model, feats_b)
+            all_emb.append(emb_a)
+
+            b_lut: dict[tuple, int] = {}
+            for i in range(len(hip_b)):
+                row = hip_b[i]
+                if np.any(row < 0):
+                    continue
+                b_lut[tuple(sorted(row.tolist()))] = i
+
+            for i in range(len(hip_a)):
+                row = hip_a[i]
+                if np.any(row < 0):
+                    continue
+                key = tuple(sorted(row.tolist()))
+                if key in b_lut:
+                    j = b_lut[key]
+                    pos_dists.append(
+                        float(np.linalg.norm(emb_a[i] - emb_b[j]))
+                    )
+
+        # Negative distances from random pairs
+        if all_emb:
+            cat_emb = np.concatenate(all_emb, axis=0)
+            n_sample = min(len(cat_emb), 500)
+            idx = rng.choice(len(cat_emb), size=n_sample, replace=False)
+            sample = cat_emb[idx]
+            diff = sample[:, None, :] - sample[None, :, :]
+            pw = np.sqrt((diff**2).sum(axis=2))
+            triu_mask = np.triu(np.ones(n_sample, dtype=bool), k=1)
+            neg_dists = pw[triu_mask].tolist()
+
+        pos = np.array(pos_dists) if pos_dists else np.array([0.0])
+        neg = np.array(neg_dists) if neg_dists else np.array([1.0])
+
+        separation = float(
+            (neg.mean() - pos.mean()) / (pos.std() + neg.std() + 1e-8)
+        )
+
+        band_label = f"{fov_lo:.0f}-{fov_hi:.0f}°"
+        band_results[band_label] = {
+            "pos_mean": float(pos.mean()),
+            "pos_std": float(pos.std()),
+            "neg_mean": float(neg.mean()),
+            "neg_std": float(neg.std()),
+            "separation": separation,
+            "n_positive": len(pos_dists),
+        }
+
+    # Plot
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+
+    labels = list(band_results.keys())
+    seps = [band_results[l]["separation"] for l in labels]
+    pos_means = [band_results[l]["pos_mean"] for l in labels]
+    neg_means = [band_results[l]["neg_mean"] for l in labels]
+
+    ax = axes[0]
+    ax.bar(labels, seps, color="#3498db")
+    ax.set_ylabel("Separation Score")
+    ax.set_title("Separation by FOV Band")
+    ax.axhline(y=4.0, color="green", linestyle="--", alpha=0.5, label="excellent (4.0)")
+    ax.axhline(y=2.0, color="orange", linestyle="--", alpha=0.5, label="good (2.0)")
+    ax.legend(fontsize=8)
+
+    ax = axes[1]
+    x = np.arange(len(labels))
+    w = 0.35
+    ax.bar(x - w / 2, pos_means, w, label="Positive", color="#2ecc71")
+    ax.bar(x + w / 2, neg_means, w, label="Negative", color="#e74c3c")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels)
+    ax.set_ylabel("Mean L2 Distance")
+    ax.set_title("Distance by FOV Band")
+    ax.legend()
+
+    path = os.path.join(EVAL_DIR, "per_fov_analysis.png")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"  {path}: " + " | ".join(
+        f"{l}: sep={band_results[l]['separation']:.2f}" for l in labels
+    ))
+
+    return band_results
+
+
+# ---------------------------------------------------------------------------
+# 7. Distortion stress test
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def distortion_stress_test(
+    model: QuadEmbedder,
+    catalog: parse.StarCatalog,
+    n_scenes: int = 80,
+    seed: int = 700,
+) -> dict:
+    """Test embedding quality under extreme lens distortion.
+
+    Generates pairs where View B has heavy barrel/pincushion distortion
+    (k1, k2 much larger than training range). This measures how well
+    the model generalizes to real wide-angle phone cameras.
+    """
+    rng = np.random.default_rng(seed)
+    model.eval()
+
+    distortion_levels = {
+        "none": (0.0, 0.0),
+        "mild": (0.05, 0.01),
+        "moderate": (0.12, 0.03),
+        "heavy": (0.25, 0.06),
+        "extreme": (0.40, 0.10),
+    }
+
+    results = {}
+
+    for level_name, (k1_mag, k2_mag) in distortion_levels.items():
+        pos_dists = []
+
+        for _ in range(n_scenes):
+            params_a = camera.random_params(
+                rng=rng, fov_range=(25.0, 60.0), distortion=False,
+            )
+            result_a = camera.project_scene(
+                catalog, params=params_a, jitter_px=1.0, rng=rng,
+            )
+            feats_a, _, hip_a = quads.extract_features_batch(
+                result_a.stars, top_n=15,
+            )
+            if len(feats_a) < 2:
+                continue
+
+            # View B: same pointing, with specific distortion level
+            k1_sign = rng.choice([-1, 1])
+            k2_sign = rng.choice([-1, 1])
+            roll_offset = rng.uniform(0, 2 * math.pi)
+            params_b = camera.CameraParams(
+                ra_rad=params_a.ra_rad,
+                dec_rad=params_a.dec_rad,
+                roll_rad=roll_offset,
+                fov_deg=params_a.fov_deg,
+                width=params_a.width,
+                height=params_a.height,
+                k1=k1_sign * k1_mag,
+                k2=k2_sign * k2_mag,
+            )
+            result_b = camera.project_scene(
+                catalog, params=params_b, mag_limit=result_a.mag_limit,
+                jitter_px=1.0, rng=rng,
+            )
+            feats_b, _, hip_b = quads.extract_features_batch(
+                result_b.stars, top_n=15,
+            )
+            if len(feats_b) < 2:
+                continue
+
+            emb_a = _embed_batch(model, feats_a)
+            emb_b = _embed_batch(model, feats_b)
+
+            b_lut: dict[tuple, int] = {}
+            for i in range(len(hip_b)):
+                row = hip_b[i]
+                if np.any(row < 0):
+                    continue
+                b_lut[tuple(sorted(row.tolist()))] = i
+
+            for i in range(len(hip_a)):
+                row = hip_a[i]
+                if np.any(row < 0):
+                    continue
+                key = tuple(sorted(row.tolist()))
+                if key in b_lut:
+                    j = b_lut[key]
+                    pos_dists.append(
+                        float(np.linalg.norm(emb_a[i] - emb_b[j]))
+                    )
+
+        pos = np.array(pos_dists) if pos_dists else np.array([0.0])
+        results[level_name] = {
+            "mean": float(pos.mean()),
+            "std": float(pos.std()),
+            "p90": float(np.percentile(pos, 90)) if len(pos) > 1 else 0.0,
+            "n_pairs": len(pos_dists),
+        }
+
+    # Plot
+    fig, ax = plt.subplots(figsize=(8, 4))
+    labels = list(results.keys())
+    means = [results[l]["mean"] for l in labels]
+    stds = [results[l]["std"] for l in labels]
+    p90s = [results[l]["p90"] for l in labels]
+
+    x = np.arange(len(labels))
+    ax.bar(x, means, yerr=stds, capsize=4, color="#3498db", alpha=0.8, label="Mean ± Std")
+    ax.scatter(x, p90s, color="#e74c3c", zorder=5, label="90th percentile", s=40)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels)
+    ax.set_ylabel("Positive Pair L2 Distance")
+    ax.set_title("Embedding Stability Under Distortion")
+    ax.legend()
+
+    for i, l in enumerate(labels):
+        ax.text(i, means[i] + stds[i] + 0.02, f"n={results[l]['n_pairs']}",
+                ha="center", fontsize=8)
+
+    path = os.path.join(EVAL_DIR, "distortion_stress.png")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"  {path}: " + " | ".join(
+        f"{l}: {results[l]['mean']:.4f}" for l in labels
+    ))
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 8. Reflection invariance test
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def reflection_invariance(
+    model: QuadEmbedder,
+    catalog: parse.StarCatalog,
+    n_scenes: int = 100,
+    seed: int = 800,
+) -> dict:
+    """Test whether the model produces similar embeddings for a quad and
+    its mirror image (y-coordinates negated in canonical frame).
+
+    This is the residual ambiguity that canonicalization doesn't resolve:
+    two quads that are reflections of each other should map to nearby
+    embeddings so that matching works regardless of which chirality the
+    detector produces.
+    """
+    from .model import _reflect_features
+
+    rng = np.random.default_rng(seed)
+    model.eval()
+
+    reflect_dists = []
+    normal_dists = []  # positive pair distances for comparison
+
+    for _ in range(n_scenes):
+        params_a = camera.random_params(rng=rng, distortion=True)
+        result_a = camera.project_scene(
+            catalog, params=params_a, jitter_px=1.0, rng=rng,
+        )
+        feats_a, _, hip_a = quads.extract_features_batch(
+            result_a.stars, top_n=15,
+        )
+        if len(feats_a) < 2:
+            continue
+
+        # Normal positive pair for comparison
+        params_b = _make_second_view(params_a, result_a.mag_limit, rng)
+        result_b = camera.project_scene(
+            catalog, params=params_b, mag_limit=result_a.mag_limit,
+            jitter_px=1.0, rng=rng,
+        )
+        feats_b, _, hip_b = quads.extract_features_batch(
+            result_b.stars, top_n=15,
+        )
+
+        emb_a = _embed_batch(model, feats_a)
+
+        # Reflected version of each quad in View A
+        feats_reflected = np.array([_reflect_features(f) for f in feats_a])
+        emb_reflected = _embed_batch(model, feats_reflected)
+
+        # Distance: original vs reflected
+        for i in range(len(emb_a)):
+            reflect_dists.append(
+                float(np.linalg.norm(emb_a[i] - emb_reflected[i]))
+            )
+
+        # Normal positive distances for comparison
+        if len(feats_b) >= 2:
+            emb_b = _embed_batch(model, feats_b)
+            b_lut: dict[tuple, int] = {}
+            for i in range(len(hip_b)):
+                row = hip_b[i]
+                if np.any(row < 0):
+                    continue
+                b_lut[tuple(sorted(row.tolist()))] = i
+
+            for i in range(len(hip_a)):
+                row = hip_a[i]
+                if np.any(row < 0):
+                    continue
+                key = tuple(sorted(row.tolist()))
+                if key in b_lut:
+                    j = b_lut[key]
+                    normal_dists.append(
+                        float(np.linalg.norm(emb_a[i] - emb_b[j]))
+                    )
+
+    reflect = np.array(reflect_dists) if reflect_dists else np.array([0.0])
+    normal = np.array(normal_dists) if normal_dists else np.array([0.0])
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+    bins = np.linspace(0, 2.0, 60)
+    ax.hist(normal, bins=bins, alpha=0.7, label=f"Normal pos ({len(normal)})",
+            color="#2ecc71", density=True)
+    ax.hist(reflect, bins=bins, alpha=0.7, label=f"Reflected ({len(reflect)})",
+            color="#9b59b6", density=True)
+    ax.set_xlabel("L2 Distance")
+    ax.set_ylabel("Density")
+    ax.set_title("Reflection Invariance: Original vs Mirrored Quads")
+    ax.legend()
+    ax.text(
+        0.98, 0.95,
+        f"reflect: {reflect.mean():.4f} ± {reflect.std():.4f}\n"
+        f"normal: {normal.mean():.4f} ± {normal.std():.4f}",
+        transform=ax.transAxes, ha="right", va="top",
+        fontsize=9, family="monospace",
+        bbox=dict(boxstyle="round", facecolor="white", alpha=0.8),
+    )
+
+    path = os.path.join(EVAL_DIR, "reflection_invariance.png")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"  {path}: reflect={reflect.mean():.4f} vs normal={normal.mean():.4f}")
+
+    return {
+        "reflect_mean": float(reflect.mean()),
+        "reflect_std": float(reflect.std()),
+        "normal_mean": float(normal.mean()),
+        "normal_std": float(normal.std()),
+        "n_reflect": len(reflect_dists),
+        "n_normal": len(normal_dists),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 9. Hard negative discrimination
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def hard_negative_discrimination(
+    model: QuadEmbedder,
+    catalog: parse.StarCatalog,
+    n_scenes: int = 50,
+    offset_deg: float = 5.0,
+    seed: int = 900,
+) -> dict:
+    """Test whether the model can distinguish quads from nearby but different
+    sky regions.
+
+    For each scene, generates quads from a pointing and from a second pointing
+    offset by `offset_deg`. Quads that share NO stars should have large
+    embedding distance (true negatives), while quads that share some stars
+    but differ in one or more (confusable negatives) should still be
+    distinguishable.
+
+    This measures discrimination at the boundary where voting needs to work.
+    """
+    rng = np.random.default_rng(seed)
+    model.eval()
+
+    # Different sky regions: no shared stars → should be easy negatives
+    diff_region_dists = []
+    # Adjacent regions: potentially similar geometry → hard negatives
+    adjacent_dists = []
+    # True positives for reference
+    pos_dists = []
+
+    for _ in range(n_scenes):
+        params_a = camera.random_params(
+            rng=rng, fov_range=(15.0, 40.0), distortion=True,
+        )
+        result_a = camera.project_scene(
+            catalog, params=params_a, jitter_px=1.0, rng=rng,
+        )
+        feats_a, _, hip_a = quads.extract_features_batch(
+            result_a.stars, top_n=15,
+        )
+        if len(feats_a) < 4:
+            continue
+
+        emb_a = _embed_batch(model, feats_a)
+
+        # Adjacent scene: offset by a few degrees
+        offset_ra = math.radians(offset_deg) / max(math.cos(params_a.dec_rad), 0.1)
+        params_adj = camera.CameraParams(
+            ra_rad=params_a.ra_rad + offset_ra,
+            dec_rad=params_a.dec_rad,
+            roll_rad=rng.uniform(0, 2 * math.pi),
+            fov_deg=params_a.fov_deg,
+            width=params_a.width,
+            height=params_a.height,
+            k1=params_a.k1, k2=params_a.k2,
+        )
+        result_adj = camera.project_scene(
+            catalog, params=params_adj, mag_limit=result_a.mag_limit,
+            jitter_px=1.0, rng=rng,
+        )
+        feats_adj, _, hip_adj = quads.extract_features_batch(
+            result_adj.stars, top_n=15,
+        )
+
+        # Distant scene: completely different part of sky
+        params_far = camera.random_params(
+            rng=rng, fov_range=(15.0, 40.0), distortion=True,
+        )
+        result_far = camera.project_scene(
+            catalog, params=params_far, jitter_px=1.0, rng=rng,
+        )
+        feats_far, _, hip_far = quads.extract_features_batch(
+            result_far.stars, top_n=15,
+        )
+
+        # Positive pair (same sky, different view)
+        params_b = _make_second_view(params_a, result_a.mag_limit, rng)
+        result_b = camera.project_scene(
+            catalog, params=params_b, mag_limit=result_a.mag_limit,
+            jitter_px=1.0, rng=rng,
+        )
+        feats_b, _, hip_b = quads.extract_features_batch(
+            result_b.stars, top_n=15,
+        )
+
+        # Embed all
+        if len(feats_adj) >= 2:
+            emb_adj = _embed_batch(model, feats_adj)
+            # Build HIP set for A quads to identify shared vs non-shared
+            a_hip_sets = []
+            for i in range(len(hip_a)):
+                row = hip_a[i]
+                if np.any(row < 0):
+                    a_hip_sets.append(None)
+                else:
+                    a_hip_sets.append(frozenset(row.tolist()))
+
+            for i in range(min(len(emb_a), 20)):
+                for j in range(min(len(emb_adj), 20)):
+                    d = float(np.linalg.norm(emb_a[i] - emb_adj[j]))
+                    adjacent_dists.append(d)
+
+        if len(feats_far) >= 2:
+            emb_far = _embed_batch(model, feats_far)
+            for i in range(min(len(emb_a), 20)):
+                for j in range(min(len(emb_far), 20)):
+                    d = float(np.linalg.norm(emb_a[i] - emb_far[j]))
+                    diff_region_dists.append(d)
+
+        if len(feats_b) >= 2:
+            emb_b = _embed_batch(model, feats_b)
+            b_lut: dict[tuple, int] = {}
+            for i in range(len(hip_b)):
+                row = hip_b[i]
+                if np.any(row < 0):
+                    continue
+                b_lut[tuple(sorted(row.tolist()))] = i
+
+            for i in range(len(hip_a)):
+                row = hip_a[i]
+                if np.any(row < 0):
+                    continue
+                key = tuple(sorted(row.tolist()))
+                if key in b_lut:
+                    j = b_lut[key]
+                    pos_dists.append(
+                        float(np.linalg.norm(emb_a[i] - emb_b[j]))
+                    )
+
+    pos = np.array(pos_dists) if pos_dists else np.array([0.0])
+    adj = np.array(adjacent_dists) if adjacent_dists else np.array([1.0])
+    far = np.array(diff_region_dists) if diff_region_dists else np.array([1.0])
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+    bins = np.linspace(0, 2.0, 80)
+    ax.hist(pos, bins=bins, alpha=0.6, label=f"Positive ({len(pos)})",
+            color="#2ecc71", density=True)
+    ax.hist(adj, bins=bins, alpha=0.6, label=f"Adjacent {offset_deg}° ({len(adj)})",
+            color="#f39c12", density=True)
+    ax.hist(far, bins=bins, alpha=0.6, label=f"Distant ({len(far)})",
+            color="#e74c3c", density=True)
+    ax.set_xlabel("L2 Distance")
+    ax.set_ylabel("Density")
+    ax.set_title("Hard Negative Discrimination: Positive vs Adjacent vs Distant")
+    ax.legend()
+
+    ax.text(
+        0.98, 0.95,
+        f"pos: {pos.mean():.4f}\n"
+        f"adj {offset_deg}°: {adj.mean():.4f}\n"
+        f"far: {far.mean():.4f}",
+        transform=ax.transAxes, ha="right", va="top",
+        fontsize=9, family="monospace",
+        bbox=dict(boxstyle="round", facecolor="white", alpha=0.8),
+    )
+
+    path = os.path.join(EVAL_DIR, "hard_negative_discrimination.png")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"  {path}: pos={pos.mean():.4f} adj={adj.mean():.4f} far={far.mean():.4f}")
+
+    return {
+        "pos_mean": float(pos.mean()),
+        "adjacent_mean": float(adj.mean()),
+        "distant_mean": float(far.mean()),
+        "pos_adj_gap": float(adj.mean() - pos.mean()),
+        "adj_far_gap": float(far.mean() - adj.mean()),
+        "n_pos": len(pos_dists),
+        "n_adj": len(adjacent_dists),
+        "n_far": len(diff_region_dists),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -587,6 +1158,34 @@ def run_all(catalog: parse.StarCatalog, model: QuadEmbedder) -> None:
 
     print("\n5. Embedding PCA...")
     embedding_pca(model, catalog, n_scenes=30)
+
+    print("\n6. Per-FOV-band analysis...")
+    fov_results = per_fov_analysis(model, catalog)
+
+    print("\n7. Distortion stress test...")
+    dist_results = distortion_stress_test(model, catalog)
+
+    print("\n8. Reflection invariance...")
+    refl_results = reflection_invariance(model, catalog)
+
+    print("\n9. Hard negative discrimination...")
+    hn_results = hard_negative_discrimination(model, catalog)
+
+    # Summary table
+    print(f"\n{'='*60}")
+    print("SUMMARY")
+    print(f"{'='*60}")
+    print(f"  Separation score: {stats['separation']:.2f}")
+    for band, br in fov_results.items():
+        print(f"  FOV {band}: separation={br['separation']:.2f}")
+    print(f"  Distortion robustness:")
+    for level, dr in dist_results.items():
+        print(f"    {level:10s}: pos_dist={dr['mean']:.4f} ± {dr['std']:.4f}")
+    print(f"  Reflection: dist={refl_results['reflect_mean']:.4f} "
+          f"(vs normal pos={refl_results['normal_mean']:.4f})")
+    print(f"  Hard negatives: pos={hn_results['pos_mean']:.4f} "
+          f"adj={hn_results['adjacent_mean']:.4f} "
+          f"far={hn_results['distant_mean']:.4f}")
 
     print(f"\nAll outputs in {EVAL_DIR}/")
 
