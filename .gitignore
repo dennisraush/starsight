@@ -1,0 +1,34 @@
+# Data files (downloaded, not tracked)
+data/hyg_v42.csv
+data/constellationship.fab
+hyg/
+
+# Eval outputs
+eval_out/
+
+# Model weights
+models/*.pt
+*.pt
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.venv/
+
+# YOLO training artifacts
+datasets/
+runs/
+
+# IDE
+.vscode/
+.idea/
+
+# debug
+*.png
+
+# OS
+.DS_Store
