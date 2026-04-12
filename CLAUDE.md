@@ -1,5 +1,7 @@
 # starsight — Blind Plate Solver via Learned Quad Embeddings
 
+`pyenv virtualenv starsight`
+
 ## Project Overview
 
 starsight is an ML-based blind plate solver: given an image of the night sky with unknown FOV, orientation, pointing direction, etc., it identifies the sky region and annotates the image with star names, constellation lines, and other overlays.
