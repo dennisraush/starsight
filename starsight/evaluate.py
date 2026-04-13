@@ -1276,24 +1276,47 @@ def hard_negative_discrimination(
 def _find_vote_peak(
     vote_ra: np.ndarray,
     vote_dec: np.ndarray,
-    bin_deg: float = 3.0,
-) -> tuple[float, float, int]:
+    bin_deg: float = 2.0,
+    weights: np.ndarray | None = None,
+) -> tuple[float, float, float]:
     """Find the densest cluster of votes using a coarse RA/DEC grid.
 
-    Bins votes into a grid, finds the peak bin, then refines by averaging
-    all votes within 5° of the peak center. Returns (ra, dec, vote_count).
+    Bins votes into a grid with neighbor smoothing, finds the peak bin,
+    then refines by weighted-averaging all votes within 5° of the peak
+    center. Returns (ra, dec, weighted_vote_count).
     Much faster than O(n²) all-pairs for large vote counts.
     """
+    n = len(vote_ra)
+    if weights is None:
+        weights = np.ones(n, dtype=np.float64)
+
     # Quantize into grid bins
     bin_rad = math.radians(bin_deg)
     ra_bins = ((vote_ra % (2 * math.pi)) / bin_rad).astype(np.int32)
     dec_bins = ((vote_dec + math.pi / 2) / bin_rad).astype(np.int32)
-    # Pack into single key per vote
-    keys = ra_bins * 10000 + dec_bins
 
-    # Count votes per bin
-    unique_keys, counts = np.unique(keys, return_counts=True)
-    best_key = unique_keys[np.argmax(counts)]
+    # Accumulate weighted votes with 3x3 neighbor smoothing (vectorized).
+    # Center bin gets full weight, 8 neighbors get half weight.
+    offsets = np.array(
+        [(dra, ddec) for dra in (-1, 0, 1) for ddec in (-1, 0, 1)],
+        dtype=np.int32,
+    )  # (9, 2)
+    kernel_w = np.where(
+        (offsets[:, 0] == 0) & (offsets[:, 1] == 0), 1.0, 0.5
+    )  # (9,)
+
+    # Broadcast: (n, 9) keys and weights
+    all_ra_bins = ra_bins[:, None] + offsets[None, :, 0]   # (n, 9)
+    all_dec_bins = dec_bins[:, None] + offsets[None, :, 1]  # (n, 9)
+    all_keys = (all_ra_bins * 10000 + all_dec_bins).ravel()  # (n*9,)
+    all_w = (weights[:, None] * kernel_w[None, :]).ravel()   # (n*9,)
+
+    # Sum weights per unique key using np.unique + np.bincount
+    unique_keys, inverse = np.unique(all_keys, return_inverse=True)
+    bin_totals = np.bincount(inverse, weights=all_w, minlength=len(unique_keys))
+    best_idx = np.argmax(bin_totals)
+    best_key = int(unique_keys[best_idx])
+    best_weight = float(bin_totals[best_idx])
 
     # Unpack peak bin center
     peak_ra_bin = best_key // 10000
@@ -1301,7 +1324,7 @@ def _find_vote_peak(
     center_ra = (peak_ra_bin + 0.5) * bin_rad
     center_dec = (peak_dec_bin + 0.5) * bin_rad - math.pi / 2
 
-    # Refine: average all votes within 5° of center
+    # Refine: weighted average of all votes within 5° of center
     cos_center = math.cos(center_dec)
     center_xyz = np.array([
         cos_center * math.cos(center_ra),
@@ -1319,12 +1342,13 @@ def _find_vote_peak(
     dots = vote_xyz @ center_xyz
     radius = math.cos(math.radians(5.0))
     cluster_mask = dots > radius
-    n_cluster = int(cluster_mask.sum())
+    n_cluster = float(weights[cluster_mask].sum())
 
-    if n_cluster == 0:
-        return float(center_ra), float(center_dec), int(counts.max())
+    if n_cluster < 1e-12:
+        return float(center_ra), float(center_dec), best_weight
 
-    peak_xyz = vote_xyz[cluster_mask].mean(axis=0)
+    cluster_w = weights[cluster_mask]
+    peak_xyz = (vote_xyz[cluster_mask] * cluster_w[:, None]).sum(axis=0) / cluster_w.sum()
     norm = np.linalg.norm(peak_xyz)
     if norm > 1e-8:
         peak_xyz /= norm
@@ -1361,6 +1385,7 @@ def index_solve_accuracy(
 
     sky_index = load_index(index_path)
     print(f"  Index loaded: {sky_index.size:,} vectors")
+    sky_index.ensure_fast_index()
 
     angular_errors = []  # degrees
     vote_counts = []     # how many votes in the winning cluster
@@ -1389,13 +1414,40 @@ def index_solve_accuracy(
         # Collect all neighbor centroids as votes
         valid = indices.ravel() >= 0
         flat_idx = indices.ravel()[valid]
+        flat_scores = scores.ravel()[valid]
+
+        # Deduplicate by HIP ID set: keep only the highest-scoring
+        # entry when multiple neighbors share the same 4-star quad.
+        hip_keys = np.sort(sky_index.hip_ids[flat_idx], axis=1)  # (M, 4)
+        # Pack 4 int32s into a single uint128-equivalent via structured dtype
+        hip_bytes = np.ascontiguousarray(hip_keys).view(
+            np.dtype((np.void, hip_keys.dtype.itemsize * 4))
+        ).ravel()  # (M,) void keys
+        # For each group, keep only the entry with the highest score.
+        # Sort by (group, -score), then take the first of each group.
+        _, inverse = np.unique(hip_bytes, return_inverse=True)
+        order = np.lexsort((-flat_scores, inverse))
+        sorted_groups = inverse[order]
+        first_mask = np.empty(len(order), dtype=bool)
+        first_mask[0] = True
+        first_mask[1:] = sorted_groups[1:] != sorted_groups[:-1]
+        keep_indices = order[first_mask]
+
+        flat_idx = flat_idx[keep_indices]
+        flat_scores = flat_scores[keep_indices]
+
         vote_ra = sky_index.ra[flat_idx]
         vote_dec = sky_index.dec[flat_idx]
 
         if len(vote_ra) < 3:
             continue
 
-        peak_ra, peak_dec, n_cluster = _find_vote_peak(vote_ra, vote_dec)
+        # Use similarity scores as vote weights
+        vote_weights = np.clip(flat_scores, 0.0, None).astype(np.float64)
+
+        peak_ra, peak_dec, n_cluster = _find_vote_peak(
+            vote_ra, vote_dec, weights=vote_weights,
+        )
         vote_counts.append(n_cluster)
 
         # Angular error via dot product

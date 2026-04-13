@@ -297,7 +297,7 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
     n_vectors = len(embeddings)
     print("\nBuilding FAISS index...")
 
-    if n_vectors < 20_000_000:
+    if n_vectors < 500_000:
         index = faiss.IndexFlatIP(config.embed_dim)
         index.add(embeddings)
         print(f"  IndexFlatIP: {index.ntotal:,} vectors, {config.embed_dim}-dim (exact search)")
@@ -307,7 +307,7 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
         index = faiss.IndexIVFFlat(quantizer, config.embed_dim, n_cells, faiss.METRIC_INNER_PRODUCT)
         index.train(embeddings)
         index.add(embeddings)
-        index.nprobe = max(32, n_cells // 4)
+        index.nprobe = min(32, n_cells // 4)
         print(f"  IndexIVFFlat: {index.ntotal:,} vectors, {config.embed_dim}-dim, "
               f"{n_cells} cells, nprobe={index.nprobe}")
 
@@ -351,6 +351,25 @@ class SkyIndex:
     @property
     def size(self) -> int:
         return self.index.ntotal
+
+    def ensure_fast_index(self) -> None:
+        """Convert a flat index to IVF if it's large enough to benefit."""
+        if isinstance(self.index, faiss.IndexFlat) and self.index.ntotal >= 500_000:
+            n = self.index.ntotal
+            d = self.index.d
+            n_cells = min(int(math.sqrt(n)), 4096)
+            quantizer = faiss.IndexFlatIP(d)
+            ivf = faiss.IndexIVFFlat(
+                quantizer, d, n_cells, faiss.METRIC_INNER_PRODUCT,
+            )
+            vectors = faiss.rev_swig_ptr(
+                self.index.get_xb(), n * d,
+            ).reshape(n, d).copy()
+            ivf.train(vectors)
+            ivf.add(vectors)
+            ivf.nprobe = min(32, n_cells // 4)
+            self.index = ivf
+            print(f"  Converted to IVFFlat: {n_cells} cells, nprobe={ivf.nprobe}")
 
     def query(
         self,
