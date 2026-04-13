@@ -1,6 +1,9 @@
 # starsight — Blind Plate Solver via Learned Quad Embeddings
 
-`pyenv virtualenv starsight`
+# General rules
+1. Use `pyenv virtualenv starsight`
+2. always run evaluation before and after changes (`python -m starsight evaluate --checkpoint quad_embedder.pt --index sky_index`). 
+3. always commit changes which improve the evaluation metrics. 
 
 ## Project Overview
 

@@ -1488,7 +1488,40 @@ def index_solve_accuracy(
         # Tile-ID voting for coarse localization — get top candidates.
         unique_tiles, inv = np.unique(vote_tile_ids, return_inverse=True)
         tile_scores_arr = np.bincount(inv, weights=vote_weights, minlength=len(unique_tiles))
-        n_candidates = min(5, len(unique_tiles))
+
+        # Tile-boundary vote merging: for each tile, add scores from
+        # neighboring tiles within ~tile_spacing (~5°) to avoid vote
+        # splitting when the true pointing sits between tile centers.
+        n_ut = len(unique_tiles)
+        if n_ut > 1:
+            # Get the center (RA, DEC) for each unique tile
+            tile_center_ra = np.empty(n_ut, dtype=np.float64)
+            tile_center_dec = np.empty(n_ut, dtype=np.float64)
+            for ui in range(n_ut):
+                mask_ui = vote_tile_ids == unique_tiles[ui]
+                tile_center_ra[ui] = tile_ra[mask_ui][0]
+                tile_center_dec[ui] = tile_dec[mask_ui][0]
+
+            # Convert to unit vectors for fast angular distance
+            cos_dec = np.cos(tile_center_dec)
+            tile_xyz = np.column_stack([
+                cos_dec * np.cos(tile_center_ra),
+                cos_dec * np.sin(tile_center_ra),
+                np.sin(tile_center_dec),
+            ])
+            # Pairwise dot products → angular distance
+            dots = tile_xyz @ tile_xyz.T
+            np.clip(dots, -1, 1, out=dots)
+            merge_radius = math.radians(7.0)  # slightly larger than tile spacing
+            neighbors = dots > math.cos(merge_radius)
+
+            # Merged score = sum of own + neighbor scores
+            merged_scores = np.array([
+                tile_scores_arr[neighbors[i]].sum() for i in range(n_ut)
+            ])
+            tile_scores_arr = merged_scores
+
+        n_candidates = min(15, len(unique_tiles))
         top_tile_indices = np.argsort(tile_scores_arr)[::-1][:n_candidates]
         n_cluster = tile_scores_arr[top_tile_indices[0]]
 
@@ -1580,7 +1613,7 @@ def index_solve_accuracy(
                         math.sin(ref_dec),
                     ])
 
-            if peak_xyz_raw is None:
+            if peak_xyz_raw is None or best_residual > 1.0:
                 continue
         else:
             # Fall back to top tile center if too few consensus matches
