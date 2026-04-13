@@ -1378,6 +1378,8 @@ def index_solve_accuracy(
 
     This measures the full pipeline: model + index + voting.
     """
+    from collections import Counter
+
     from .build_index import load_index
 
     rng = np.random.default_rng(seed)
@@ -1386,6 +1388,8 @@ def index_solve_accuracy(
     sky_index = load_index(index_path)
     print(f"  Index loaded: {sky_index.size:,} vectors")
     sky_index.ensure_fast_index()
+
+    hip_to_idx = catalog.hip_lookup()
 
     angular_errors = []  # degrees
     vote_counts = []     # how many votes in the winning cluster
@@ -1429,7 +1433,6 @@ def index_solve_accuracy(
         match_hip[top1_valid] = sky_index.hip_ids[top1_idx[top1_valid]]
 
         # Build consensus: for each query HIP → most-voted catalog HIP
-        from collections import Counter
         star_votes: dict[int, Counter] = {}
         for qi in range(n_q):
             if not top1_valid[qi]:
@@ -1475,8 +1478,6 @@ def index_solve_accuracy(
 
         tile_ra = sky_index.ra[flat_idx]
         tile_dec = sky_index.dec[flat_idx]
-        quad_ra = sky_index.quad_ra[flat_idx]
-        quad_dec = sky_index.quad_dec[flat_idx]
         vote_tile_ids = sky_index.tile_id[flat_idx]
 
         if len(tile_ra) < 3:
@@ -1496,31 +1497,84 @@ def index_solve_accuracy(
         tile_center_ra = float(tile_ra[tile_mask][0])
         tile_center_dec = float(tile_dec[tile_mask][0])
 
-        # Refine using quad sky centroids near the winning tile.
-        cos_tc = math.cos(tile_center_dec)
-        tc_xyz = np.array([
-            cos_tc * math.cos(tile_center_ra),
-            cos_tc * math.sin(tile_center_ra),
-            math.sin(tile_center_dec),
-        ])
-        cos_qd = np.cos(quad_dec)
-        q_xyz = np.column_stack([
-            cos_qd * np.cos(quad_ra),
-            cos_qd * np.sin(quad_ra),
-            np.sin(quad_dec),
-        ])
-        dots = q_xyz @ tc_xyz
-        near_mask = dots > math.cos(math.radians(15.0))
+        # Refine via affine fit of consensus star correspondences.
+        # Collect matched pairs: detected pixel (x, y) ↔ catalog (ra, dec)
+        star_px = {}  # query HIP → (x, y)
+        for s in result.stars:
+            if s.hip > 0:
+                star_px[s.hip] = (s.x, s.y)
 
-        if near_mask.sum() >= 3:
-            w = vote_weights[near_mask]
-            peak_xyz_raw = (q_xyz[near_mask] * w[:, None]).sum(axis=0)
+        px_list = []
+        cat_ra_list = []
+        cat_dec_list = []
+        for qh, ch in consensus.items():
+            if qh in star_px and ch in hip_to_idx:
+                px_list.append(star_px[qh])
+                cidx = hip_to_idx[ch]
+                cat_ra_list.append(float(catalog.stars[cidx]["ra_rad"]))
+                cat_dec_list.append(float(catalog.stars[cidx]["dec_rad"]))
+
+        ra0, dec0 = tile_center_ra, tile_center_dec
+        cos_dec0 = math.cos(dec0)
+        sin_dec0 = math.sin(dec0)
+
+        if len(px_list) >= 3:
+            px_arr = np.array(px_list)          # (M, 2)
+            c_ra = np.array(cat_ra_list)        # (M,)
+            c_dec = np.array(cat_dec_list)       # (M,)
+
+            # Gnomonic projection of catalog stars onto tangent plane at tile center
+            dra = c_ra - ra0
+            cos_cd = np.cos(c_dec)
+            sin_cd = np.sin(c_dec)
+            cos_dra = np.cos(dra)
+            D = sin_dec0 * sin_cd + cos_dec0 * cos_cd * cos_dra
+            D = np.maximum(D, 1e-10)
+            xi = cos_cd * np.sin(dra) / D
+            eta = (sin_cd * cos_dec0 - cos_cd * sin_dec0 * cos_dra) / D
+
+            # Fit affine: pixel (x, y, 1) → tangent plane (xi, eta)
+            M_pts = len(px_arr)
+            A = np.column_stack([px_arr, np.ones(M_pts)])
+            abc, _, _, _ = np.linalg.lstsq(A, xi, rcond=None)
+            def_, _, _, _ = np.linalg.lstsq(A, eta, rcond=None)
+
+            # Map image center → tangent plane → boresight
+            img_cx = params.width / 2.0
+            img_cy = params.height / 2.0
+            xi_c = abc[0] * img_cx + abc[1] * img_cy + abc[2]
+            eta_c = def_[0] * img_cx + def_[1] * img_cy + def_[2]
+
+            # Inverse gnomonic: tangent plane → RA/DEC
+            rho = math.sqrt(float(xi_c)**2 + float(eta_c)**2)
+            if rho > 1e-10:
+                c_ang = math.atan(rho)
+                cos_c = math.cos(c_ang)
+                sin_c = math.sin(c_ang)
+                ref_dec = math.asin(
+                    cos_c * sin_dec0 + float(eta_c) * sin_c * cos_dec0 / rho
+                )
+                ref_ra = ra0 + math.atan2(
+                    float(xi_c) * sin_c,
+                    rho * cos_dec0 * cos_c - float(eta_c) * sin_dec0 * sin_c,
+                )
+            else:
+                ref_ra, ref_dec = ra0, dec0
+
+            cos_ref = math.cos(ref_dec)
+            peak_xyz_raw = np.array([
+                cos_ref * math.cos(ref_ra),
+                cos_ref * math.sin(ref_ra),
+                math.sin(ref_dec),
+            ])
         else:
-            peak_xyz_raw = tc_xyz.copy()
-
-        norm = np.linalg.norm(peak_xyz_raw)
-        if norm > 1e-8:
-            peak_xyz_raw /= norm
+            # Fall back to tile center if too few consensus matches
+            cos_tc = math.cos(tile_center_dec)
+            peak_xyz_raw = np.array([
+                cos_tc * math.cos(tile_center_ra),
+                cos_tc * math.sin(tile_center_ra),
+                math.sin(tile_center_dec),
+            ])
 
         vote_counts.append(n_cluster)
 
