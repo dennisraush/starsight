@@ -16,8 +16,8 @@ Output files:
   sky_index.faiss  — the FAISS index (32-dim, N vectors)
   sky_index.npz    — metadata arrays:
       hip_ids   (N, 4) int32  — HIP IDs of the 4 stars per quad (brightest-first)
-      ra        (N,)   float32 — RA of quad centroid on the sky (radians)
-      dec       (N,)   float32 — DEC of quad centroid on the sky (radians)
+      ra        (N,)   float32 — RA of tile center / camera boresight (radians)
+      dec       (N,)   float32 — DEC of tile center / camera boresight (radians)
       tile_id   (N,)   int32  — which tile this quad came from
 """
 
@@ -121,7 +121,7 @@ class IndexConfig:
     """Configuration for the sky index builder."""
 
     tile_spacing_deg: float = 5.0       # spacing between tile centers
-    tile_fov_scales: tuple[float, ...] = (12.0, 25.0, 50.0, 75.0)  # FOVs per tile center
+    tile_fov_scales: tuple[float, ...] = (5.0, 9.0, 16.0, 28.0, 50.0, 80.0)  # FOVs per tile center
     tile_width: int = 1280              # image dimensions for projection
     tile_height: int = 960
     mag_limit: float = 6.5             # limiting magnitude for catalog stars
@@ -158,7 +158,6 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
     model.eval()
     print(f"  Model loaded on {device}")
 
-    # Build HIP lookup for centroid computation
     hip_to_idx = catalog.hip_lookup()
 
     # Generate tile centers
@@ -171,8 +170,10 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
     all_features = []    # list of (Q, 24) arrays
     all_hip_ids = []     # list of (Q, 4) arrays
     all_tile_ids = []    # list of (Q,) arrays
-    all_ra = []          # list of (Q,) arrays
-    all_dec = []         # list of (Q,) arrays
+    all_ra = []          # list of (Q,) arrays  — tile center RA
+    all_dec = []         # list of (Q,) arrays  — tile center DEC
+    all_quad_ra = []     # list of (Q,) arrays  — quad sky centroid RA
+    all_quad_dec = []    # list of (Q,) arrays  — quad sky centroid DEC
     total_quads = 0
     tiles_with_quads = 0
 
@@ -213,10 +214,15 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
             if len(features) == 0:
                 continue
 
-            ra_arr = np.empty(len(features), dtype=np.float32)
-            dec_arr = np.empty(len(features), dtype=np.float32)
+            # Store tile center as the primary vote target.
+            ra_arr = np.full(len(features), ra, dtype=np.float32)
+            dec_arr = np.full(len(features), dec, dtype=np.float32)
+
+            # Also store quad sky centroids for fine refinement.
+            qra = np.empty(len(features), dtype=np.float32)
+            qdec = np.empty(len(features), dtype=np.float32)
             for i in range(len(features)):
-                ra_arr[i], dec_arr[i] = _quad_sky_centroid(
+                qra[i], qdec[i] = _quad_sky_centroid(
                     hip_ids[i], hip_to_idx, catalog.stars,
                 )
 
@@ -225,6 +231,8 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
             all_tile_ids.append(np.full(len(features), tile_idx, dtype=np.int32))
             all_ra.append(ra_arr)
             all_dec.append(dec_arr)
+            all_quad_ra.append(qra)
+            all_quad_dec.append(qdec)
 
             total_quads += len(features)
             tiles_with_quads += 1
@@ -248,29 +256,17 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
     features_all = np.concatenate(all_features, axis=0)   # (N, 24)
     hip_ids_all = np.concatenate(all_hip_ids, axis=0)     # (N, 4)
     tile_ids_all = np.concatenate(all_tile_ids, axis=0)   # (N,)
-    ra_all = np.concatenate(all_ra, axis=0)               # (N,)
-    dec_all = np.concatenate(all_dec, axis=0)              # (N,)
+    ra_all = np.concatenate(all_ra, axis=0)               # (N,) tile center
+    dec_all = np.concatenate(all_dec, axis=0)              # (N,) tile center
+    quad_ra_all = np.concatenate(all_quad_ra, axis=0)      # (N,) quad centroid
+    quad_dec_all = np.concatenate(all_quad_dec, axis=0)    # (N,) quad centroid
 
-    # Deduplicate: same 4 HIP IDs (sorted) = same quad seen from overlapping tiles.
-    # Keep only the first occurrence.
-    print("Deduplicating quads...")
-    sorted_hips = np.sort(hip_ids_all, axis=1)  # (N, 4)
-    # Convert to hashable tuples for dedup
-    seen: set[tuple[int, ...]] = set()
-    keep = np.zeros(len(features_all), dtype=bool)
-    for i in range(len(sorted_hips)):
-        key = tuple(sorted_hips[i].tolist())
-        if key not in seen:
-            seen.add(key)
-            keep[i] = True
-
-    n_before = len(features_all)
-    features_all = features_all[keep]
-    hip_ids_all = hip_ids_all[keep]
-    tile_ids_all = tile_ids_all[keep]
-    ra_all = ra_all[keep]
-    dec_all = dec_all[keep]
-    print(f"  {n_before:,} → {len(features_all):,} unique quads ({n_before - len(features_all):,} duplicates removed)")
+    # No deduplication: keep all (quad, tile) pairs so that each quad
+    # votes for the tile center it was actually observed from.  Overlapping
+    # tiles mean the same quad appears multiple times, each with its correct
+    # tile center — this gives the voting step many coherent votes for the
+    # right tile.
+    print(f"  {len(features_all):,} total quads (no dedup — each votes for its tile center)")
 
     # Compute embeddings in batches
     print(f"\nComputing embeddings ({len(features_all):,} quads, batch_size={config.batch_size})...")
@@ -321,6 +317,8 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
         hip_ids=hip_ids_all,
         ra=ra_all,
         dec=dec_all,
+        quad_ra=quad_ra_all,
+        quad_dec=quad_dec_all,
         tile_id=tile_ids_all,
     )
 
@@ -344,8 +342,10 @@ class SkyIndex:
 
     index: faiss.Index              # FAISS index (N, 32)
     hip_ids: np.ndarray             # (N, 4) int32
-    ra: np.ndarray                  # (N,) float32 — quad centroid RA (radians)
-    dec: np.ndarray                 # (N,) float32 — quad centroid DEC (radians)
+    ra: np.ndarray                  # (N,) float32 — tile center RA (radians)
+    dec: np.ndarray                 # (N,) float32 — tile center DEC (radians)
+    quad_ra: np.ndarray             # (N,) float32 — quad sky centroid RA (radians)
+    quad_dec: np.ndarray            # (N,) float32 — quad sky centroid DEC (radians)
     tile_id: np.ndarray             # (N,) int32
 
     @property
@@ -367,7 +367,7 @@ class SkyIndex:
             ).reshape(n, d).copy()
             ivf.train(vectors)
             ivf.add(vectors)
-            ivf.nprobe = min(32, n_cells // 4)
+            ivf.nprobe = min(64, n_cells // 4)
             self.index = ivf
             print(f"  Converted to IVFFlat: {n_cells} cells, nprobe={ivf.nprobe}")
 
@@ -410,6 +410,8 @@ def load_index(prefix: str = "sky_index") -> SkyIndex:
         hip_ids=meta["hip_ids"],
         ra=meta["ra"],
         dec=meta["dec"],
+        quad_ra=meta.get("quad_ra", meta["ra"]),
+        quad_dec=meta.get("quad_dec", meta["dec"]),
         tile_id=meta["tile_id"],
     )
 
@@ -435,7 +437,7 @@ def main():
         help="Tile spacing in degrees (default: 5.0)",
     )
     parser.add_argument(
-        "--fov-scales", type=float, nargs="+", default=[12.0, 25.0, 50.0, 75.0],
+        "--fov-scales", type=float, nargs="+", default=[5.0, 9.0, 16.0, 28.0, 50.0, 80.0],
         help="FOV scales per tile center in degrees (default: 12 25 50 75)",
     )
     parser.add_argument(

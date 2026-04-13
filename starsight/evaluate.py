@@ -1276,13 +1276,13 @@ def hard_negative_discrimination(
 def _find_vote_peak(
     vote_ra: np.ndarray,
     vote_dec: np.ndarray,
-    bin_deg: float = 2.0,
+    bin_deg: float = 1.0,
     weights: np.ndarray | None = None,
 ) -> tuple[float, float, float]:
     """Find the densest cluster of votes using a coarse RA/DEC grid.
 
     Bins votes into a grid with neighbor smoothing, finds the peak bin,
-    then refines by weighted-averaging all votes within 5° of the peak
+    then refines by weighted-averaging all votes within 3° of the peak
     center. Returns (ra, dec, weighted_vote_count).
     Much faster than O(n²) all-pairs for large vote counts.
     """
@@ -1324,7 +1324,7 @@ def _find_vote_peak(
     center_ra = (peak_ra_bin + 0.5) * bin_rad
     center_dec = (peak_dec_bin + 0.5) * bin_rad - math.pi / 2
 
-    # Refine: weighted average of all votes within 5° of center
+    # Refine: weighted average of all votes within 3° of center
     cos_center = math.cos(center_dec)
     center_xyz = np.array([
         cos_center * math.cos(center_ra),
@@ -1340,7 +1340,7 @@ def _find_vote_peak(
     ])
 
     dots = vote_xyz @ center_xyz
-    radius = math.cos(math.radians(5.0))
+    radius = math.cos(math.radians(3.0))
     cluster_mask = dots > radius
     n_cluster = float(weights[cluster_mask].sum())
 
@@ -1411,59 +1411,127 @@ def index_solve_accuracy(
 
         scores, indices = sky_index.query(emb, k=k_neighbors)
 
-        # Collect all neighbor centroids as votes
-        valid = indices.ravel() >= 0
-        flat_idx = indices.ravel()[valid]
-        flat_scores = scores.ravel()[valid]
+        # --- Star-consistency filtering ---
+        # For each query quad, take the top-1 match and build a
+        # consensus star mapping: each query star (by index in the
+        # top-15 list) should map to the same catalog HIP ID across
+        # all quads that contain it.  Quads that disagree with the
+        # consensus are likely false positives.
+        n_q = len(feats)
+        top1_idx = indices[:, 0]   # (n_q,) index entries
+        top1_scores = scores[:, 0]
+        top1_valid = top1_idx >= 0
 
-        # Deduplicate by HIP ID set: keep only the highest-scoring
-        # entry when multiple neighbors share the same 4-star quad.
-        hip_keys = np.sort(sky_index.hip_ids[flat_idx], axis=1)  # (M, 4)
-        # Pack 4 int32s into a single uint128-equivalent via structured dtype
-        hip_bytes = np.ascontiguousarray(hip_keys).view(
-            np.dtype((np.void, hip_keys.dtype.itemsize * 4))
-        ).ravel()  # (M,) void keys
-        # For each group, keep only the entry with the highest score.
-        # Sort by (group, -score), then take the first of each group.
-        _, inverse = np.unique(hip_bytes, return_inverse=True)
-        order = np.lexsort((-flat_scores, inverse))
-        sorted_groups = inverse[order]
-        first_mask = np.empty(len(order), dtype=bool)
-        first_mask[0] = True
-        first_mask[1:] = sorted_groups[1:] != sorted_groups[:-1]
-        keep_indices = order[first_mask]
+        # hip has shape (n_q, 4) — query quad HIP IDs (brightest-first)
+        # sky_index.hip_ids[top1_idx] — matched catalog HIP IDs
+        query_hip = hip  # (n_q, 4)
+        match_hip = np.zeros((n_q, 4), dtype=np.int32)
+        match_hip[top1_valid] = sky_index.hip_ids[top1_idx[top1_valid]]
 
-        flat_idx = flat_idx[keep_indices]
-        flat_scores = flat_scores[keep_indices]
+        # Build consensus: for each query HIP → most-voted catalog HIP
+        from collections import Counter
+        star_votes: dict[int, Counter] = {}
+        for qi in range(n_q):
+            if not top1_valid[qi]:
+                continue
+            for si in range(4):
+                qh = int(query_hip[qi, si])
+                ch = int(match_hip[qi, si])
+                if qh not in star_votes:
+                    star_votes[qh] = Counter()
+                star_votes[qh][ch] += 1
 
-        vote_ra = sky_index.ra[flat_idx]
-        vote_dec = sky_index.dec[flat_idx]
+        # Consensus: most frequent catalog HIP for each query HIP
+        consensus = {}
+        for qh, ctr in star_votes.items():
+            consensus[qh] = ctr.most_common(1)[0][0]
 
-        if len(vote_ra) < 3:
+        # Filter: keep quads where all 4 star assignments match consensus
+        consistent = np.zeros(n_q, dtype=bool)
+        for qi in range(n_q):
+            if not top1_valid[qi]:
+                continue
+            ok = True
+            for si in range(4):
+                qh = int(query_hip[qi, si])
+                ch = int(match_hip[qi, si])
+                if consensus.get(qh) != ch:
+                    ok = False
+                    break
+            consistent[qi] = ok
+
+        # Use ALL k neighbors for consistent quads, only for tile voting
+        # Expand consistent mask to all k neighbors
+        consistent_expanded = np.repeat(consistent, k_neighbors)
+        flat_valid = indices.ravel() >= 0
+        keep = consistent_expanded & flat_valid
+        flat_idx = indices.ravel()[keep]
+        flat_scores = scores.ravel()[keep]
+
+        if len(flat_idx) < 3:
+            # Fall back to unfiltered if too few consistent quads
+            flat_idx = indices.ravel()[flat_valid]
+            flat_scores = scores.ravel()[flat_valid]
+
+        tile_ra = sky_index.ra[flat_idx]
+        tile_dec = sky_index.dec[flat_idx]
+        quad_ra = sky_index.quad_ra[flat_idx]
+        quad_dec = sky_index.quad_dec[flat_idx]
+        vote_tile_ids = sky_index.tile_id[flat_idx]
+
+        if len(tile_ra) < 3:
             continue
 
-        # Use similarity scores as vote weights
         vote_weights = np.clip(flat_scores, 0.0, None).astype(np.float64)
 
-        peak_ra, peak_dec, n_cluster = _find_vote_peak(
-            vote_ra, vote_dec, weights=vote_weights,
-        )
+        # Tile-ID voting for coarse localization.
+        unique_tiles, inv = np.unique(vote_tile_ids, return_inverse=True)
+        tile_scores_arr = np.bincount(inv, weights=vote_weights, minlength=len(unique_tiles))
+        best_tile_idx = np.argmax(tile_scores_arr)
+        best_tile = unique_tiles[best_tile_idx]
+        n_cluster = tile_scores_arr[best_tile_idx]
+
+        # Get the winning tile center
+        tile_mask = vote_tile_ids == best_tile
+        tile_center_ra = float(tile_ra[tile_mask][0])
+        tile_center_dec = float(tile_dec[tile_mask][0])
+
+        # Refine using quad sky centroids near the winning tile.
+        cos_tc = math.cos(tile_center_dec)
+        tc_xyz = np.array([
+            cos_tc * math.cos(tile_center_ra),
+            cos_tc * math.sin(tile_center_ra),
+            math.sin(tile_center_dec),
+        ])
+        cos_qd = np.cos(quad_dec)
+        q_xyz = np.column_stack([
+            cos_qd * np.cos(quad_ra),
+            cos_qd * np.sin(quad_ra),
+            np.sin(quad_dec),
+        ])
+        dots = q_xyz @ tc_xyz
+        near_mask = dots > math.cos(math.radians(15.0))
+
+        if near_mask.sum() >= 3:
+            w = vote_weights[near_mask]
+            peak_xyz_raw = (q_xyz[near_mask] * w[:, None]).sum(axis=0)
+        else:
+            peak_xyz_raw = tc_xyz.copy()
+
+        norm = np.linalg.norm(peak_xyz_raw)
+        if norm > 1e-8:
+            peak_xyz_raw /= norm
+
         vote_counts.append(n_cluster)
 
         # Angular error via dot product
-        cos_peak = math.cos(peak_dec)
-        peak_xyz = np.array([
-            cos_peak * math.cos(peak_ra),
-            cos_peak * math.sin(peak_ra),
-            math.sin(peak_dec),
-        ])
         gt_cos_dec = math.cos(params.dec_rad)
         gt_xyz = np.array([
             gt_cos_dec * math.cos(params.ra_rad),
             gt_cos_dec * math.sin(params.ra_rad),
             math.sin(params.dec_rad),
         ])
-        dot = float(np.clip(np.dot(peak_xyz, gt_xyz), -1, 1))
+        dot = float(np.clip(np.dot(peak_xyz_raw, gt_xyz), -1, 1))
         error_deg = math.degrees(math.acos(dot))
         angular_errors.append(error_deg)
 

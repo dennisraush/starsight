@@ -56,8 +56,8 @@ def _add_build_index_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--checkpoint", default="quad_embedder.pt", help="Path to trained model checkpoint (default: quad_embedder.pt)")
     p.add_argument("--output", "-o", default="sky_index", help="Output file prefix (default: sky_index)")
     p.add_argument("--spacing", type=float, default=5.0, help="Tile spacing in degrees (default: 5.0)")
-    p.add_argument("--fov-scales", type=float, nargs="+", default=[12.0, 25.0, 50.0, 75.0],
-                   help="FOV scales per tile center in degrees (default: 12 25 50 75)")
+    p.add_argument("--fov-scales", type=float, nargs="+", default=[5.0, 9.0, 16.0, 28.0, 50.0, 80.0],
+                   help="FOV scales per tile center in degrees (default: 5 9 16 28 50 80)")
     p.add_argument("--mag-limit", type=float, default=6.5, help="Limiting magnitude (default: 6.5)")
     p.add_argument("--top-n", type=int, default=15, help="Brightest N stars per tile for quads (default: 15)")
     p.add_argument("--max-quads", type=int, default=None, help="Max quads per tile (default: all)")
