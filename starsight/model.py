@@ -721,4 +721,4 @@ if __name__ == "__main__":
     print(f"    distance: {stats['neg_mean']:.4f} +/- {stats['neg_std']:.4f}")
     print(f"  Separation score: {stats['separation']:.2f}")
     print(f"    (higher = better; >2 is good, >4 is excellent)")
-    print(f"\nTo run full eval:  python -m training.evaluate {ckpt_path}")
+    print(f"\nTo run full eval:  python -m starsight evaluate {ckpt_path}")

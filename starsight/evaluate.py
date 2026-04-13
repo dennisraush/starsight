@@ -13,7 +13,7 @@ Generates a set of debug images and plots for inspecting model quality:
 9. Hard negative discrimination (nearby sky regions with similar quads)
 
 Run:
-    python -m training.evaluate [model_checkpoint.pt]
+    python -m starsight evaluate [model_checkpoint.pt]
 
 If no checkpoint is given, trains a small model on the fly.
 Outputs to eval_out/ directory.
