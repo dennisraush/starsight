@@ -11,9 +11,14 @@ Generates a set of debug images and plots for inspecting model quality:
 7. Distortion stress test (heavy barrel/pincushion distortion)
 8. Reflection invariance test (mirror a quad, check embedding distance)
 9. Hard negative discrimination (nearby sky regions with similar quads)
+10. Index-based end-to-end solve accuracy (if index provided)
+
+All numeric metrics are saved to metrics.json for longitudinal comparison
+across models and index configurations. Use `compare_reports()` or the
+CLI `python -m starsight compare` to diff multiple runs.
 
 Run:
-    python -m starsight evaluate [model_checkpoint.pt]
+    python -m starsight evaluate [--checkpoint model.pt] [--index sky_index]
 
 If no checkpoint is given, trains a small model on the fly.
 Outputs to eval_out/ directory.
@@ -21,10 +26,13 @@ Outputs to eval_out/ directory.
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 
 import cv2
 import matplotlib
@@ -38,6 +46,45 @@ from .model import QuadEmbedder, TrainConfig, train
 
 
 EVAL_DIR = "eval_out"
+
+
+# ---------------------------------------------------------------------------
+# Metadata collection
+# ---------------------------------------------------------------------------
+
+def _git_hash() -> str:
+    """Return short git hash of HEAD, or 'unknown'."""
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+    except Exception:
+        return "unknown"
+
+
+def _collect_metadata(
+    checkpoint: str | None,
+    model: QuadEmbedder,
+    index_path: str | None = None,
+) -> dict:
+    """Gather run metadata for the metrics report."""
+    meta: dict = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "git_hash": _git_hash(),
+        "checkpoint": checkpoint or "(trained on-the-fly)",
+        "device": str(next(model.parameters()).device),
+    }
+    # Model architecture
+    meta["model"] = {
+        "embed_dim": model.net[-1].out_features,
+        "hidden_dim": model.net[0].out_features,
+        "input_dim": model.net[0].in_features,
+        "param_count": sum(p.numel() for p in model.parameters()),
+    }
+    if index_path:
+        meta["index"] = index_path
+    return meta
 
 
 # ---------------------------------------------------------------------------
@@ -306,7 +353,39 @@ def distance_histogram(
     plt.close(fig)
     print(f"  {path}: separation={separation:.2f}")
 
-    return {"pos": pos, "neg": neg, "separation": separation}
+    # Compute overlap: fraction of positive distances above the negative median
+    neg_median = float(np.median(neg))
+    pos_above_neg_median = float((pos > neg_median).mean()) if len(pos) > 0 else 1.0
+
+    # Equal error rate approximation: threshold where FPR ≈ FNR
+    thresholds = np.linspace(0, 2.0, 500)
+    best_eer = 1.0
+    best_thr = 0.0
+    for thr in thresholds:
+        fnr = (pos > thr).mean() if len(pos) > 0 else 0.0
+        fpr = (neg <= thr).mean() if len(neg) > 0 else 0.0
+        eer = (fnr + fpr) / 2
+        if abs(fnr - fpr) < abs(best_eer * 2 - 1):
+            best_eer = eer
+            best_thr = thr
+
+    return {
+        "pos_mean": float(pos.mean()),
+        "pos_std": float(pos.std()),
+        "pos_median": float(np.median(pos)),
+        "pos_p90": float(np.percentile(pos, 90)) if len(pos) > 1 else 0.0,
+        "pos_p99": float(np.percentile(pos, 99)) if len(pos) > 1 else 0.0,
+        "neg_mean": float(neg.mean()),
+        "neg_std": float(neg.std()),
+        "neg_median": float(neg_median),
+        "neg_p10": float(np.percentile(neg, 10)) if len(neg) > 1 else 0.0,
+        "separation": separation,
+        "eer": float(best_eer),
+        "eer_threshold": float(best_thr),
+        "pos_above_neg_median": pos_above_neg_median,
+        "n_positive": len(pos),
+        "n_negative": len(neg),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -379,11 +458,59 @@ def retrieval_accuracy(
 
     recall = {k: hits[k] / max(total, 1) for k in ks}
 
+    # Mean reciprocal rank — computed from the same data collected above
+    mrr_sum = 0.0
+    mrr_count = 0
+
+    # Re-derive from the same seed (same scenes), but this time track ranks
+    rng2 = np.random.default_rng(seed)
+    for _ in range(n_scenes):
+        params_a = camera.random_params(rng=rng2, distortion=True)
+        result_a = camera.project_scene(catalog, params=params_a, jitter_px=1.0, rng=rng2)
+        feats_a2, _, hip_a2 = quads.extract_features_batch(result_a.stars, top_n=15)
+
+        params_b = _make_second_view(params_a, result_a.mag_limit, rng2)
+        result_b = camera.project_scene(
+            catalog, params=params_b, mag_limit=result_a.mag_limit,
+            jitter_px=rng2.uniform(0.5, 3.0), rng=rng2,
+        )
+        feats_b2, _, hip_b2 = quads.extract_features_batch(result_b.stars, top_n=15)
+
+        if len(feats_a2) < 2 or len(feats_b2) < 2:
+            continue
+
+        emb_a2 = _embed_batch(model, feats_a2)
+        emb_b2 = _embed_batch(model, feats_b2)
+
+        b_lut2: dict[tuple, int] = {}
+        for i in range(len(hip_b2)):
+            row = hip_b2[i]
+            if np.any(row < 0):
+                continue
+            b_lut2[tuple(sorted(row.tolist()))] = i
+
+        dists2 = np.linalg.norm(emb_a2[:, None] - emb_b2[None, :], axis=2)
+        nn_idx = np.argsort(dists2, axis=1)
+
+        for i in range(len(hip_a2)):
+            row = hip_a2[i]
+            if np.any(row < 0):
+                continue
+            key = tuple(sorted(row.tolist()))
+            if key not in b_lut2:
+                continue
+            j_true = b_lut2[key]
+            rank = int(np.where(nn_idx[i] == j_true)[0][0]) + 1
+            mrr_sum += 1.0 / rank
+            mrr_count += 1
+
+    mrr = mrr_sum / max(mrr_count, 1)
+
     fig, ax = plt.subplots(figsize=(6, 3.5))
     ax.bar([str(k) for k in ks], [recall[k] * 100 for k in ks], color="#3498db")
     ax.set_xlabel("k")
     ax.set_ylabel("Recall@k (%)")
-    ax.set_title(f"Retrieval Accuracy (n={total} queries)")
+    ax.set_title(f"Retrieval Accuracy (n={total} queries, MRR={mrr:.3f})")
     ax.set_ylim(0, 105)
     for i, k in enumerate(ks):
         ax.text(i, recall[k] * 100 + 1.5, f"{recall[k]*100:.1f}%", ha="center", fontsize=9)
@@ -392,9 +519,13 @@ def retrieval_accuracy(
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
-    print(f"  {path}: " + " | ".join(f"R@{k}={recall[k]*100:.1f}%" for k in ks))
+    print(f"  {path}: " + " | ".join(f"R@{k}={recall[k]*100:.1f}%" for k in ks) + f" | MRR={mrr:.3f}")
 
-    return {"total_queries": total, "recall": recall}
+    return {
+        "total_queries": total,
+        "recall": {f"R@{k}": recall[k] for k in ks},
+        "mrr": mrr,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1138,20 +1269,353 @@ def hard_negative_discrimination(
 
 
 # ---------------------------------------------------------------------------
+# 10. Index-based end-to-end solve accuracy
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def _find_vote_peak(
+    vote_ra: np.ndarray,
+    vote_dec: np.ndarray,
+    bin_deg: float = 3.0,
+) -> tuple[float, float, int]:
+    """Find the densest cluster of votes using a coarse RA/DEC grid.
+
+    Bins votes into a grid, finds the peak bin, then refines by averaging
+    all votes within 5° of the peak center. Returns (ra, dec, vote_count).
+    Much faster than O(n²) all-pairs for large vote counts.
+    """
+    # Quantize into grid bins
+    bin_rad = math.radians(bin_deg)
+    ra_bins = ((vote_ra % (2 * math.pi)) / bin_rad).astype(np.int32)
+    dec_bins = ((vote_dec + math.pi / 2) / bin_rad).astype(np.int32)
+    # Pack into single key per vote
+    keys = ra_bins * 10000 + dec_bins
+
+    # Count votes per bin
+    unique_keys, counts = np.unique(keys, return_counts=True)
+    best_key = unique_keys[np.argmax(counts)]
+
+    # Unpack peak bin center
+    peak_ra_bin = best_key // 10000
+    peak_dec_bin = best_key % 10000
+    center_ra = (peak_ra_bin + 0.5) * bin_rad
+    center_dec = (peak_dec_bin + 0.5) * bin_rad - math.pi / 2
+
+    # Refine: average all votes within 5° of center
+    cos_center = math.cos(center_dec)
+    center_xyz = np.array([
+        cos_center * math.cos(center_ra),
+        cos_center * math.sin(center_ra),
+        math.sin(center_dec),
+    ])
+
+    cos_dec_v = np.cos(vote_dec)
+    vote_xyz = np.column_stack([
+        cos_dec_v * np.cos(vote_ra),
+        cos_dec_v * np.sin(vote_ra),
+        np.sin(vote_dec),
+    ])
+
+    dots = vote_xyz @ center_xyz
+    radius = math.cos(math.radians(5.0))
+    cluster_mask = dots > radius
+    n_cluster = int(cluster_mask.sum())
+
+    if n_cluster == 0:
+        return float(center_ra), float(center_dec), int(counts.max())
+
+    peak_xyz = vote_xyz[cluster_mask].mean(axis=0)
+    norm = np.linalg.norm(peak_xyz)
+    if norm > 1e-8:
+        peak_xyz /= norm
+
+    peak_dec = math.asin(np.clip(peak_xyz[2], -1, 1))
+    peak_ra = math.atan2(peak_xyz[1], peak_xyz[0]) % (2 * math.pi)
+
+    return float(peak_ra), float(peak_dec), n_cluster
+
+
+def index_solve_accuracy(
+    model: QuadEmbedder,
+    catalog: parse.StarCatalog,
+    index_path: str,
+    n_scenes: int = 100,
+    k_neighbors: int = 20,
+    seed: int = 1000,
+) -> dict:
+    """End-to-end plate-solving accuracy using the FAISS index.
+
+    For each synthetic scene with known ground-truth (RA, DEC):
+    1. Project catalog stars through a random camera
+    2. Extract quads and embed them
+    3. Query the FAISS index for nearest neighbors
+    4. Accumulate votes via grid binning, find peak cluster
+    5. Measure angular error between peak and ground truth
+
+    This measures the full pipeline: model + index + voting.
+    """
+    from .build_index import load_index
+
+    rng = np.random.default_rng(seed)
+    model.eval()
+
+    sky_index = load_index(index_path)
+    print(f"  Index loaded: {sky_index.size:,} vectors")
+
+    angular_errors = []  # degrees
+    vote_counts = []     # how many votes in the winning cluster
+    n_quads_per_scene = []
+
+    for si in range(n_scenes):
+        params = camera.random_params(rng=rng, distortion=True)
+        result = camera.project_scene(
+            catalog, params=params, jitter_px=rng.uniform(0.5, 3.0), rng=rng,
+        )
+        feats, _, hip = quads.extract_features_batch(result.stars, top_n=15)
+
+        if len(feats) < 4:
+            continue
+
+        n_quads_per_scene.append(len(feats))
+
+        emb = _embed_batch(model, feats)
+        # L2-normalize for cosine search
+        norms = np.linalg.norm(emb, axis=1, keepdims=True)
+        emb = emb / np.maximum(norms, 1e-8)
+        emb = emb.astype(np.float32)
+
+        scores, indices = sky_index.query(emb, k=k_neighbors)
+
+        # Collect all neighbor centroids as votes
+        valid = indices.ravel() >= 0
+        flat_idx = indices.ravel()[valid]
+        vote_ra = sky_index.ra[flat_idx]
+        vote_dec = sky_index.dec[flat_idx]
+
+        if len(vote_ra) < 3:
+            continue
+
+        peak_ra, peak_dec, n_cluster = _find_vote_peak(vote_ra, vote_dec)
+        vote_counts.append(n_cluster)
+
+        # Angular error via dot product
+        cos_peak = math.cos(peak_dec)
+        peak_xyz = np.array([
+            cos_peak * math.cos(peak_ra),
+            cos_peak * math.sin(peak_ra),
+            math.sin(peak_dec),
+        ])
+        gt_cos_dec = math.cos(params.dec_rad)
+        gt_xyz = np.array([
+            gt_cos_dec * math.cos(params.ra_rad),
+            gt_cos_dec * math.sin(params.ra_rad),
+            math.sin(params.dec_rad),
+        ])
+        dot = float(np.clip(np.dot(peak_xyz, gt_xyz), -1, 1))
+        error_deg = math.degrees(math.acos(dot))
+        angular_errors.append(error_deg)
+
+        if (si + 1) % 25 == 0:
+            print(f"    scene {si + 1}/{n_scenes}")
+
+    errors = np.array(angular_errors)
+    votes = np.array(vote_counts)
+    n_quads = np.array(n_quads_per_scene)
+
+    # Solve rate at different thresholds
+    thresholds_deg = [1.0, 2.0, 5.0, 10.0, 20.0]
+    solve_rates = {}
+    for thr in thresholds_deg:
+        solve_rates[f"<{thr}deg"] = float((errors < thr).mean()) if len(errors) > 0 else 0.0
+
+    # Plot
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+
+    ax = axes[0]
+    ax.hist(errors, bins=50, color="#3498db", alpha=0.8)
+    ax.set_xlabel("Angular Error (degrees)")
+    ax.set_ylabel("Count")
+    ax.set_title(f"Pointing Error Distribution (n={len(errors)})")
+    for thr in [1, 5, 10]:
+        rate = (errors < thr).mean() * 100 if len(errors) > 0 else 0
+        ax.axvline(thr, color="red", linestyle="--", alpha=0.5)
+        ax.text(thr + 0.5, ax.get_ylim()[1] * 0.9, f"<{thr}°: {rate:.0f}%", fontsize=8)
+
+    ax = axes[1]
+    ax.scatter(n_quads[:len(errors)], errors, s=8, alpha=0.5, color="#2ecc71")
+    ax.set_xlabel("Quads per Scene")
+    ax.set_ylabel("Angular Error (deg)")
+    ax.set_title("Error vs Quad Count")
+    ax.set_yscale("log")
+
+    ax = axes[2]
+    ax.scatter(votes[:len(errors)], errors, s=8, alpha=0.5, color="#e74c3c")
+    ax.set_xlabel("Votes in Winning Cluster")
+    ax.set_ylabel("Angular Error (deg)")
+    ax.set_title("Error vs Vote Concentration")
+    ax.set_yscale("log")
+
+    path = os.path.join(EVAL_DIR, "index_solve_accuracy.png")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+    results = {
+        "n_scenes": len(errors),
+        "median_error_deg": float(np.median(errors)) if len(errors) > 0 else float("inf"),
+        "mean_error_deg": float(errors.mean()) if len(errors) > 0 else float("inf"),
+        "p90_error_deg": float(np.percentile(errors, 90)) if len(errors) > 1 else float("inf"),
+        "solve_rates": solve_rates,
+        "median_votes": float(np.median(votes)) if len(votes) > 0 else 0,
+        "median_quads": float(np.median(n_quads)) if len(n_quads) > 0 else 0,
+        "index_size": sky_index.size,
+    }
+
+    print(f"  {path}")
+    print(f"    Median error: {results['median_error_deg']:.2f}°")
+    print(f"    Solve rates: " + " | ".join(
+        f"{k}: {v*100:.1f}%" for k, v in solve_rates.items()
+    ))
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Comparison utility
+# ---------------------------------------------------------------------------
+
+def compare_reports(*report_paths: str) -> str:
+    """Load multiple metrics.json files and produce a comparison table.
+
+    Returns the formatted table as a string (also prints it).
+    """
+    reports = []
+    for p in report_paths:
+        with open(p) as f:
+            reports.append(json.load(f))
+
+    if not reports:
+        return "No reports to compare."
+
+    # Header: short label for each run
+    labels = []
+    for r in reports:
+        meta = r.get("metadata", {})
+        ts = meta.get("timestamp", "?")[:10]
+        ckpt = os.path.basename(meta.get("checkpoint", "?"))
+        git = meta.get("git_hash", "?")[:7]
+        labels.append(f"{ts} {ckpt} ({git})")
+
+    # Collect all scalar metrics to compare
+    key_metrics = [
+        ("distance.separation",      lambda r: r.get("distance", {}).get("separation")),
+        ("distance.eer",             lambda r: r.get("distance", {}).get("eer")),
+        ("distance.pos_mean",        lambda r: r.get("distance", {}).get("pos_mean")),
+        ("distance.neg_mean",        lambda r: r.get("distance", {}).get("neg_mean")),
+        ("retrieval.R@1",            lambda r: r.get("retrieval", {}).get("recall", {}).get("R@1")),
+        ("retrieval.R@5",            lambda r: r.get("retrieval", {}).get("recall", {}).get("R@5")),
+        ("retrieval.R@10",           lambda r: r.get("retrieval", {}).get("recall", {}).get("R@10")),
+        ("retrieval.mrr",            lambda r: r.get("retrieval", {}).get("mrr")),
+        ("reflection.reflect_mean",  lambda r: r.get("reflection", {}).get("reflect_mean")),
+        ("hard_neg.pos_adj_gap",     lambda r: r.get("hard_negatives", {}).get("pos_adj_gap")),
+    ]
+
+    # Add distortion levels
+    for level in ["none", "mild", "moderate", "heavy", "extreme"]:
+        key_metrics.append((
+            f"distortion.{level}",
+            lambda r, l=level: r.get("distortion", {}).get(l, {}).get("mean"),
+        ))
+
+    # Add FOV bands
+    for band in ["5-15°", "15-35°", "35-60°", "60-90°"]:
+        key_metrics.append((
+            f"fov.{band}.sep",
+            lambda r, b=band: r.get("per_fov", {}).get(b, {}).get("separation"),
+        ))
+
+    # Add index solve rates if present
+    for thr in ["<1.0deg", "<5.0deg", "<10.0deg"]:
+        key_metrics.append((
+            f"solve.{thr}",
+            lambda r, t=thr: r.get("index_solve", {}).get("solve_rates", {}).get(t),
+        ))
+    key_metrics.append((
+        "solve.median_err",
+        lambda r: r.get("index_solve", {}).get("median_error_deg"),
+    ))
+
+    # Build table
+    col_width = max(len(l) for l in labels) + 2
+    name_width = max(len(k) for k, _ in key_metrics) + 2
+    header = f"{'Metric':<{name_width}}" + "".join(f"{l:>{col_width}}" for l in labels)
+
+    lines = [header, "-" * len(header)]
+
+    for name, extractor in key_metrics:
+        values = [extractor(r) for r in reports]
+        if all(v is None for v in values):
+            continue
+        row = f"{name:<{name_width}}"
+        for v in values:
+            if v is None:
+                row += f"{'—':>{col_width}}"
+            elif isinstance(v, float):
+                if abs(v) < 0.001 or abs(v) >= 1000:
+                    row += f"{v:>{col_width}.4e}"
+                else:
+                    row += f"{v:>{col_width}.4f}"
+            else:
+                row += f"{str(v):>{col_width}}"
+        lines.append(row)
+
+    # Delta column if exactly 2 reports
+    if len(reports) == 2:
+        lines.append("")
+        lines.append("Deltas (run2 - run1):")
+        for name, extractor in key_metrics:
+            v1 = extractor(reports[0])
+            v2 = extractor(reports[1])
+            if v1 is None or v2 is None:
+                continue
+            if not isinstance(v1, (int, float)) or not isinstance(v2, (int, float)):
+                continue
+            delta = v2 - v1
+            sign = "+" if delta >= 0 else ""
+            lines.append(f"  {name:<{name_width}} {sign}{delta:.4f}")
+
+    table = "\n".join(lines)
+    print(table)
+    return table
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-def run_all(catalog: parse.StarCatalog, model: QuadEmbedder) -> None:
+def run_all(
+    catalog: parse.StarCatalog,
+    model: QuadEmbedder,
+    checkpoint: str | None = None,
+    index_path: str | None = None,
+) -> dict:
+    """Run the full evaluation suite and save metrics.json.
+
+    Returns a dict containing all numeric metrics plus metadata.
+    """
     os.makedirs(EVAL_DIR, exist_ok=True)
+    report: dict = {}
+
+    report["metadata"] = _collect_metadata(checkpoint, model, index_path)
 
     print("\n1. Scene pair visualizations...")
     scene_pair_images(model, catalog, n_scenes=6)
 
     print("\n2. Distance histogram...")
-    stats = distance_histogram(model, catalog, n_scenes=100)
+    report["distance"] = distance_histogram(model, catalog, n_scenes=100)
 
     print("\n3. Retrieval accuracy...")
-    retrieval_accuracy(model, catalog, n_scenes=100)
+    report["retrieval"] = retrieval_accuracy(model, catalog, n_scenes=100)
 
     print("\n4. Failure gallery...")
     failure_gallery(model, catalog, n_scenes=100)
@@ -1160,34 +1624,62 @@ def run_all(catalog: parse.StarCatalog, model: QuadEmbedder) -> None:
     embedding_pca(model, catalog, n_scenes=30)
 
     print("\n6. Per-FOV-band analysis...")
-    fov_results = per_fov_analysis(model, catalog)
+    report["per_fov"] = per_fov_analysis(model, catalog)
 
     print("\n7. Distortion stress test...")
-    dist_results = distortion_stress_test(model, catalog)
+    report["distortion"] = distortion_stress_test(model, catalog)
 
     print("\n8. Reflection invariance...")
-    refl_results = reflection_invariance(model, catalog)
+    report["reflection"] = reflection_invariance(model, catalog)
 
     print("\n9. Hard negative discrimination...")
-    hn_results = hard_negative_discrimination(model, catalog)
+    report["hard_negatives"] = hard_negative_discrimination(model, catalog)
+
+    if index_path:
+        print("\n10. Index-based solve accuracy...")
+        report["index_solve"] = index_solve_accuracy(
+            model, catalog, index_path, n_scenes=200,
+        )
+
+    # Save metrics.json
+    metrics_path = os.path.join(EVAL_DIR, "metrics.json")
+    with open(metrics_path, "w") as f:
+        json.dump(report, f, indent=2, default=str)
+    print(f"\nMetrics saved to {metrics_path}")
 
     # Summary table
     print(f"\n{'='*60}")
     print("SUMMARY")
     print(f"{'='*60}")
-    print(f"  Separation score: {stats['separation']:.2f}")
-    for band, br in fov_results.items():
-        print(f"  FOV {band}: separation={br['separation']:.2f}")
+    dist = report["distance"]
+    print(f"  Separation: {dist['separation']:.2f}  |  EER: {dist['eer']:.4f} @ threshold {dist['eer_threshold']:.3f}")
+    print(f"  Positive dist: {dist['pos_mean']:.4f} ± {dist['pos_std']:.4f}  (p90={dist['pos_p90']:.4f})")
+    print(f"  Negative dist: {dist['neg_mean']:.4f} ± {dist['neg_std']:.4f}")
+
+    ret = report["retrieval"]
+    recall_str = " | ".join(f"{k}={v*100:.1f}%" for k, v in ret["recall"].items())
+    print(f"  Retrieval: {recall_str}  MRR={ret['mrr']:.3f}")
+
+    for band, br in report["per_fov"].items():
+        print(f"  FOV {band}: sep={br['separation']:.2f}  pos={br['pos_mean']:.4f}")
     print(f"  Distortion robustness:")
-    for level, dr in dist_results.items():
-        print(f"    {level:10s}: pos_dist={dr['mean']:.4f} ± {dr['std']:.4f}")
-    print(f"  Reflection: dist={refl_results['reflect_mean']:.4f} "
-          f"(vs normal pos={refl_results['normal_mean']:.4f})")
-    print(f"  Hard negatives: pos={hn_results['pos_mean']:.4f} "
-          f"adj={hn_results['adjacent_mean']:.4f} "
-          f"far={hn_results['distant_mean']:.4f}")
+    for level, dr in report["distortion"].items():
+        print(f"    {level:10s}: {dr['mean']:.4f} ± {dr['std']:.4f}  (p90={dr['p90']:.4f})")
+    refl = report["reflection"]
+    print(f"  Reflection: {refl['reflect_mean']:.4f} (vs normal pos={refl['normal_mean']:.4f})")
+    hn = report["hard_negatives"]
+    print(f"  Hard negatives: pos={hn['pos_mean']:.4f} adj={hn['adjacent_mean']:.4f} far={hn['distant_mean']:.4f}")
+
+    if "index_solve" in report:
+        idx = report["index_solve"]
+        print(f"  Index solve (n={idx['n_scenes']}, index={idx['index_size']:,} vectors):")
+        print(f"    Median error: {idx['median_error_deg']:.2f}°  |  p90: {idx['p90_error_deg']:.2f}°")
+        rates = idx["solve_rates"]
+        print(f"    Solve rates: " + " | ".join(f"{k}: {v*100:.1f}%" for k, v in rates.items()))
 
     print(f"\nAll outputs in {EVAL_DIR}/")
+
+    return report
 
 
 if __name__ == "__main__":
@@ -1198,4 +1690,4 @@ if __name__ == "__main__":
     checkpoint = sys.argv[1] if len(sys.argv) > 1 else None
     model = _load_or_train(catalog, checkpoint)
 
-    run_all(catalog, model)
+    run_all(catalog, model, checkpoint=checkpoint)

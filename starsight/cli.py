@@ -84,6 +84,16 @@ def _add_evaluate_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--output-dir", default="eval_out", help="Output directory for plots (default: eval_out)")
 
 
+def _add_compare_parser(subparsers: argparse._SubParsersAction) -> None:
+    p = subparsers.add_parser(
+        "compare",
+        help="Compare metrics from multiple evaluation runs",
+        description="Load metrics.json files from multiple eval runs and print a side-by-side "
+                    "comparison table. Useful for tracking model/index improvements over time.",
+    )
+    p.add_argument("reports", nargs="+", help="Paths to metrics.json files to compare")
+
+
 def _run_train(args: argparse.Namespace) -> None:
     import torch
     from . import parse
@@ -191,7 +201,12 @@ def _run_evaluate(args: argparse.Namespace) -> None:
         config = TrainConfig(pairs_per_epoch=10000, epochs=10, seed=42)
         model = train(catalog, config)
 
-    run_all(catalog, model)
+    run_all(catalog, model, checkpoint=args.checkpoint, index_path=args.index)
+
+
+def _run_compare(args: argparse.Namespace) -> None:
+    from .evaluate import compare_reports
+    compare_reports(*args.reports)
 
 
 def main() -> None:
@@ -204,6 +219,7 @@ def main() -> None:
     _add_train_parser(subparsers)
     _add_build_index_parser(subparsers)
     _add_evaluate_parser(subparsers)
+    _add_compare_parser(subparsers)
 
     args = parser.parse_args()
 
@@ -213,6 +229,8 @@ def main() -> None:
         _run_build_index(args)
     elif args.command == "evaluate":
         _run_evaluate(args)
+    elif args.command == "compare":
+        _run_compare(args)
 
 
 if __name__ == "__main__":
