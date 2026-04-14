@@ -47,6 +47,14 @@ class SolveResult:
     confidence: float = 0.0      # Peak-vote / median-vote ratio (higher = sharper winner)
     failure_reason: str = ""     # Human-readable reason when success=False
     fov_deg: float = 0.0         # Estimated horizontal FOV (degrees)
+    # Affine tangent-plane coefficients: pixel (x,y) → (xi, eta)
+    #   xi  = affine_abc[0]*x + affine_abc[1]*y + affine_abc[2]
+    #   eta = affine_def[0]*x + affine_def[1]*y + affine_def[2]
+    # relative to tangent plane centered on (affine_ra0, affine_dec0)
+    affine_abc: np.ndarray | None = None
+    affine_def: np.ndarray | None = None
+    affine_ra0: float = 0.0      # Tangent-plane reference RA (radians)
+    affine_dec0: float = 0.0     # Tangent-plane reference DEC (radians)
 
 
 def _filter_outlier_bright(
@@ -270,6 +278,8 @@ def _single_trial(
         best_dec = 0.0
         best_abc = np.zeros(3)
         best_def = np.zeros(3)
+        best_ra0 = 0.0
+        best_dec0 = 0.0
 
         for ti in top_tile_indices:
             tile = unique_tiles[ti]
@@ -356,6 +366,8 @@ def _single_trial(
                 best_dec = ref_dec
                 best_abc = abc
                 best_def = def_
+                best_ra0 = ra0
+                best_dec0 = dec0
 
         # Estimate FOV from the affine coefficients: pixel scale in
         # radians/pixel from the Jacobian of the (px → tangent-plane) map.
@@ -392,6 +404,10 @@ def _single_trial(
             confidence=confidence,
             failure_reason=reason,
             fov_deg=est_fov,
+            affine_abc=best_abc,
+            affine_def=best_def,
+            affine_ra0=best_ra0,
+            affine_dec0=best_dec0,
         )
     else:
         # Fall back to top tile center

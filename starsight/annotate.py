@@ -80,6 +80,166 @@ def _project_radec_to_pixel(
     return px, py, visible
 
 
+def _radec_to_tangent(
+    ra_rad: np.ndarray,
+    dec_rad: np.ndarray,
+    ra0: float,
+    dec0: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Gnomonic (tangent-plane) projection of (RA, DEC) relative to (ra0, dec0).
+
+    Returns (xi, eta, in_front).
+    """
+    cos_dec0 = math.cos(dec0)
+    sin_dec0 = math.sin(dec0)
+    dra = ra_rad - ra0
+    cos_cd = np.cos(dec_rad)
+    sin_cd = np.sin(dec_rad)
+    cos_dra = np.cos(dra)
+    D = sin_dec0 * sin_cd + cos_dec0 * cos_cd * cos_dra
+    in_front = D > 1e-6
+    D_safe = np.maximum(D, 1e-10)
+    xi = cos_cd * np.sin(dra) / D_safe
+    eta = (sin_cd * cos_dec0 - cos_cd * sin_dec0 * cos_dra) / D_safe
+    return xi, eta, in_front
+
+
+def _fit_tangent_to_pixel(
+    catalog: parse.StarCatalog,
+    consensus: dict[int, int],
+    detected_stars: list,
+    ra0: float,
+    dec0: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Fit a polynomial transform from tangent-plane (xi, eta) → pixel (x, y).
+
+    Uses the consensus star correspondences (detected ↔ catalog) to fit a
+    2nd-order polynomial that captures lens distortion. Falls back to linear
+    if fewer than 6 matches.
+
+    Returns (coeffs_x, coeffs_y) for the design matrix
+    [1, xi, eta, xi², xi*eta, eta²], or None if too few matches.
+    """
+    hip_to_idx = catalog.hip_lookup()
+
+    # Build correspondence: catalog tangent-plane → detected pixel
+    xi_list, eta_list, px_list, py_list = [], [], [], []
+    star_by_hyg = {s.hyg_id: s for s in detected_stars}
+
+    for hyg_id, hip_id in consensus.items():
+        if hyg_id not in star_by_hyg or hip_id not in hip_to_idx:
+            continue
+        s = star_by_hyg[hyg_id]
+        cidx = hip_to_idx[hip_id]
+        cat_ra = float(catalog.stars[cidx]["ra_rad"])
+        cat_dec = float(catalog.stars[cidx]["dec_rad"])
+
+        xi, eta, inf = _radec_to_tangent(
+            np.array([cat_ra]), np.array([cat_dec]), ra0, dec0,
+        )
+        if not inf[0]:
+            continue
+        xi_list.append(float(xi[0]))
+        eta_list.append(float(eta[0]))
+        px_list.append(s.x)
+        py_list.append(s.y)
+
+    n = len(xi_list)
+    if n < 3:
+        return None
+
+    xi_arr = np.array(xi_list)
+    eta_arr = np.array(eta_list)
+    px_arr = np.array(px_list)
+    py_arr = np.array(py_list)
+
+    # Reject outlier consensus matches: wrong star IDs produce tangent-plane
+    # coords far from the field center. Use median absolute deviation.
+    xi_med = np.median(xi_arr)
+    eta_med = np.median(eta_arr)
+    dist = np.sqrt((xi_arr - xi_med) ** 2 + (eta_arr - eta_med) ** 2)
+    mad = np.median(dist)
+    inlier = dist < max(mad * 5, 0.05)  # generous but catches wild outliers
+    if inlier.sum() < 3:
+        return None
+
+    xi_arr = xi_arr[inlier]
+    eta_arr = eta_arr[inlier]
+    px_arr = px_arr[inlier]
+    py_arr = py_arr[inlier]
+    n = len(xi_arr)
+
+    if n >= 6:
+        # Quadratic: [1, xi, eta, xi², xi*eta, eta²]
+        A = np.column_stack([
+            np.ones(n), xi_arr, eta_arr,
+            xi_arr ** 2, xi_arr * eta_arr, eta_arr ** 2,
+        ])
+    else:
+        # Linear fallback: [1, xi, eta]
+        A = np.column_stack([np.ones(n), xi_arr, eta_arr])
+
+    coeffs_x, _, _, _ = np.linalg.lstsq(A, px_arr, rcond=None)
+    coeffs_y, _, _, _ = np.linalg.lstsq(A, py_arr, rcond=None)
+
+    # Second pass: reject pixel-space outliers from the fit
+    pred_x = A @ coeffs_x
+    pred_y = A @ coeffs_y
+    resid = np.sqrt((pred_x - px_arr) ** 2 + (pred_y - py_arr) ** 2)
+    good = resid < max(np.median(resid) * 5, 10.0)
+    if good.sum() >= 3 and good.sum() < n:
+        xi_arr = xi_arr[good]
+        eta_arr = eta_arr[good]
+        px_arr = px_arr[good]
+        py_arr = py_arr[good]
+        n = len(xi_arr)
+        if n >= 6:
+            A = np.column_stack([
+                np.ones(n), xi_arr, eta_arr,
+                xi_arr ** 2, xi_arr * eta_arr, eta_arr ** 2,
+            ])
+        else:
+            A = np.column_stack([np.ones(n), xi_arr, eta_arr])
+        coeffs_x, _, _, _ = np.linalg.lstsq(A, px_arr, rcond=None)
+        coeffs_y, _, _, _ = np.linalg.lstsq(A, py_arr, rcond=None)
+
+    return coeffs_x, coeffs_y
+
+
+def _project_radec_via_poly(
+    ra_rad: np.ndarray,
+    dec_rad: np.ndarray,
+    coeffs_x: np.ndarray,
+    coeffs_y: np.ndarray,
+    ra0: float,
+    dec0: float,
+    width: int,
+    height: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Project (RA, DEC) to pixel via polynomial tangent-plane → pixel transform."""
+    xi, eta, in_front = _radec_to_tangent(ra_rad, dec_rad, ra0, dec0)
+
+    n = len(ra_rad)
+    if len(coeffs_x) >= 6:
+        A = np.column_stack([
+            np.ones(n), xi, eta,
+            xi ** 2, xi * eta, eta ** 2,
+        ])
+    else:
+        A = np.column_stack([np.ones(n), xi, eta])
+
+    px = A @ coeffs_x
+    py = A @ coeffs_y
+
+    margin = 50
+    visible = (
+        in_front
+        & (px >= -margin) & (px < width + margin)
+        & (py >= -margin) & (py < height + margin)
+    )
+    return px, py, visible
+
+
 def _draw_polyline(
     img: np.ndarray,
     pts: list[tuple[float, float]],
@@ -108,6 +268,10 @@ def annotate_image(
     color: tuple[int, int, int] = (0, 255, 0),
     label_mag_limit: float = 5.0,
     constellation_name_mag: float = 4.5,
+    consensus: dict[int, int] | None = None,
+    detected_stars: list | None = None,
+    affine_ra0: float = 0.0,
+    affine_dec0: float = 0.0,
 ) -> np.ndarray:
     """Draw constellation overlay on a solved image.
 
@@ -122,6 +286,11 @@ def annotate_image(
     color : BGR color for the overlay
     label_mag_limit : label stars brighter than this
     constellation_name_mag : show constellation name if brightest star < this
+    consensus : dict mapping detected hyg_id → catalog HIP from the solve.
+        When provided with detected_stars, fits a polynomial transform from
+        the matched correspondences for accurate projection.
+    detected_stars : list of detected stars (with .x, .y, .hyg_id attributes).
+    affine_ra0, affine_dec0 : tangent-plane reference point for the polynomial.
 
     Returns
     -------
@@ -129,11 +298,6 @@ def annotate_image(
     """
     h, w = image.shape[:2]
     out = image.copy()
-
-    params = CameraParams(
-        ra_rad=ra_rad, dec_rad=dec_rad, roll_rad=roll_rad,
-        fov_deg=fov_deg, width=w, height=h,
-    )
 
     # --- Project catalog stars ---
     diag_fov = fov_deg * math.sqrt(1 + (h / w) ** 2)
@@ -145,9 +309,27 @@ def annotate_image(
 
     ra_arr = bright["ra_rad"].astype(np.float64)
     dec_arr = bright["dec_rad"].astype(np.float64)
-    px, py, vis = _project_radec_to_pixel(ra_arr, dec_arr, params)
 
-    hip_to_idx = catalog.hip_lookup()
+    # Try polynomial projection from consensus matches (most accurate)
+    poly_coeffs = None
+    if consensus and detected_stars:
+        poly_coeffs = _fit_tangent_to_pixel(
+            catalog, consensus, detected_stars, affine_ra0, affine_dec0,
+        )
+
+    if poly_coeffs is not None:
+        coeffs_x, coeffs_y = poly_coeffs
+        px, py, vis = _project_radec_via_poly(
+            ra_arr, dec_arr, coeffs_x, coeffs_y,
+            affine_ra0, affine_dec0, w, h,
+        )
+    else:
+        params = CameraParams(
+            ra_rad=ra_rad, dec_rad=dec_rad, roll_rad=roll_rad,
+            fov_deg=fov_deg, width=w, height=h,
+        )
+        px, py, vis = _project_radec_to_pixel(ra_arr, dec_arr, params)
+
     # Map HIP → pixel for constellation line drawing
     hip_px: dict[int, tuple[float, float]] = {}
     for i in range(len(bright)):

@@ -318,23 +318,35 @@ def _run_solve(args: argparse.Namespace) -> None:
         fov = result.fov_deg if result.fov_deg > 0 else 40.0
         print(f"  FOV estimate: {fov:.1f}°")
 
-        # Estimate roll by matching detections to projected catalog
-        print("Estimating roll for overlay...")
-        roll = estimate_roll(
-            catalog, stars,
-            result.ra_rad, result.dec_rad,
-            fov_deg=fov,
-            img_width=w, img_height=h,
-        )
-        print(f"  Roll: {_math.degrees(roll):.1f}°")
-
-        annotated = annotate_image(
-            image, catalog,
-            ra_rad=result.ra_rad,
-            dec_rad=result.dec_rad,
-            roll_rad=roll,
-            fov_deg=fov,
-        )
+        if result.consensus and result.affine_ra0 != 0.0:
+            print("  Using polynomial projection from consensus matches")
+            annotated = annotate_image(
+                image, catalog,
+                ra_rad=result.ra_rad,
+                dec_rad=result.dec_rad,
+                fov_deg=fov,
+                consensus=result.consensus,
+                detected_stars=stars,
+                affine_ra0=result.affine_ra0,
+                affine_dec0=result.affine_dec0,
+            )
+        else:
+            # Fallback: estimate roll and use camera model projection
+            print("Estimating roll for overlay...")
+            roll = estimate_roll(
+                catalog, stars,
+                result.ra_rad, result.dec_rad,
+                fov_deg=fov,
+                img_width=w, img_height=h,
+            )
+            print(f"  Roll: {_math.degrees(roll):.1f}°")
+            annotated = annotate_image(
+                image, catalog,
+                ra_rad=result.ra_rad,
+                dec_rad=result.dec_rad,
+                roll_rad=roll,
+                fov_deg=fov,
+            )
         cv2.imwrite(output_path, annotated)
         print(f"Annotated image: {output_path}")
     else:
