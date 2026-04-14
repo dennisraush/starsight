@@ -22,10 +22,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from itertools import combinations
+from itertools import combinations, permutations
 
 import cv2
 import numpy as np
+
+# All 24 permutations of (0,1,2,3) — used for multi-permutation query emission.
+_ALL_PERMS = np.array(list(permutations(range(4))), dtype=np.intp)  # (24, 4)
 
 from .camera import ProjectedStar, CameraParams, SyntheticImage
 
@@ -280,6 +283,119 @@ def extract_features_batch(
     hip_ids = hip[combos]  # (Q, 4)
 
     return features, hyg_ids, hip_ids
+
+
+def extract_features_batch_all_perms(
+    stars: list[ProjectedStar],
+    top_n: int = 15,
+    max_quads: int | None = None,
+    rng: np.random.Generator | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Emit all 24 per-quad permutations as separate feature vectors.
+
+    Used at query time when magnitudes may be unreliable (e.g. saturated
+    stars). The catalog index is built assuming brightness ordering; if the
+    query's observed mag order is scrambled, most of its features won't
+    match. By emitting all 4! orderings of each quad, we guarantee one
+    variant has the same ordering as the catalog entry.
+
+    Returns
+    -------
+    features : (24Q, 24) float32
+    hyg_ids  : (24Q, 4) int32 — reordered to match feature position order
+    hip_ids  : (24Q, 4) int32 — reordered to match feature position order
+    quad_id  : (24Q,)   int32 — original quad index (0..Q-1), for grouping
+    """
+    by_brightness = sorted(stars, key=lambda s: s.mag)[:top_n]
+    n = len(by_brightness)
+
+    if n < 4:
+        return (
+            np.empty((0, 24), dtype=np.float32),
+            np.empty((0, 4), dtype=np.int32),
+            np.empty((0, 4), dtype=np.int32),
+            np.empty((0,), dtype=np.int32),
+        )
+
+    xy = np.array([[s.x, s.y] for s in by_brightness], dtype=np.float64)
+    mag = np.array([s.mag for s in by_brightness], dtype=np.float32)
+    hyg = np.array([s.hyg_id for s in by_brightness], dtype=np.int32)
+    hip = np.array([s.hip for s in by_brightness], dtype=np.int32)
+
+    combos = np.array(list(combinations(range(n), 4)), dtype=np.intp)
+    Q = len(combos)
+
+    if max_quads is not None and Q > max_quads:
+        rng = rng or np.random.default_rng()
+        sel = rng.choice(Q, size=max_quads, replace=False)
+        combos = combos[sel]
+        Q = len(combos)
+
+    # Expand each quad into 24 permutations: (Q, 24, 4)
+    # combos[:, perm] indexes each permutation order
+    perm_combos = combos[:, _ALL_PERMS]  # (Q, 24, 4)
+    perm_combos = perm_combos.reshape(Q * 24, 4)
+    quad_id = np.repeat(np.arange(Q, dtype=np.int32), 24)
+
+    # Gather positions and mags for all (quad, perm) rows
+    all_pos = xy[perm_combos]  # (24Q, 4, 2)
+    all_mag = mag[perm_combos]  # (24Q, 4)
+
+    # Canonicalize (no mag-sort — use the permutation's own ordering)
+    centroids = all_pos.mean(axis=1, keepdims=True)
+    all_pos = all_pos - centroids
+
+    diffs = all_pos[:, _PAIR_I] - all_pos[:, _PAIR_J]
+    pw_dist = np.sqrt((diffs ** 2).sum(axis=2))
+    scales = pw_dist.max(axis=1)
+
+    valid = scales > 1e-8
+    all_pos = all_pos[valid]
+    all_mag = all_mag[valid]
+    perm_combos = perm_combos[valid]
+    pw_dist = pw_dist[valid]
+    scales = scales[valid]
+    quad_id = quad_id[valid]
+    M = int(valid.sum())
+
+    if M == 0:
+        return (
+            np.empty((0, 24), dtype=np.float32),
+            np.empty((0, 4), dtype=np.int32),
+            np.empty((0, 4), dtype=np.int32),
+            np.empty((0,), dtype=np.int32),
+        )
+
+    all_pos = all_pos / scales[:, None, None]
+    pw_dist = pw_dist / scales[:, None]
+
+    # Rotate so position[0] (the "chosen anchor") is on +x
+    angles = np.arctan2(all_pos[:, 0, 1], all_pos[:, 0, 0])
+    cos_a = np.cos(-angles)
+    sin_a = np.sin(-angles)
+    R = np.stack([
+        np.stack([cos_a, -sin_a], axis=1),
+        np.stack([sin_a,  cos_a], axis=1),
+    ], axis=1)
+    all_pos = np.einsum('qij,qsj->qsi', R, all_pos)
+
+    features = np.empty((M, 24), dtype=np.float32)
+    features[:, 0:8] = all_pos.reshape(M, 8)
+
+    mag_mean = all_mag.mean(axis=1, keepdims=True)
+    mag_range = all_mag.max(axis=1) - all_mag.min(axis=1)
+    mag_range_safe = np.where(mag_range > 1e-6, mag_range, 1.0)
+    features[:, 8:12] = (all_mag - mag_mean) / mag_range_safe[:, None]
+
+    features[:, 12:18] = pw_dist
+    features[:, 18:24] = np.abs(
+        all_mag[:, _PAIR_I] - all_mag[:, _PAIR_J]
+    )
+
+    hyg_ids = hyg[perm_combos]
+    hip_ids = hip[perm_combos]
+
+    return features, hyg_ids, hip_ids, quad_id
 
 
 def extract_quads(
