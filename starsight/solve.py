@@ -46,6 +46,7 @@ class SolveResult:
     consensus: dict[int, int] | None = None  # detected_idx → catalog HIP
     confidence: float = 0.0      # Peak-vote / median-vote ratio (higher = sharper winner)
     failure_reason: str = ""     # Human-readable reason when success=False
+    fov_deg: float = 0.0         # Estimated horizontal FOV (degrees)
 
 
 def _filter_outlier_bright(
@@ -267,6 +268,8 @@ def _single_trial(
         best_residual = float("inf")
         best_ra = 0.0
         best_dec = 0.0
+        best_abc = np.zeros(3)
+        best_def = np.zeros(3)
 
         for ti in top_tile_indices:
             tile = unique_tiles[ti]
@@ -351,6 +354,16 @@ def _single_trial(
 
                 best_ra = ref_ra
                 best_dec = ref_dec
+                best_abc = abc
+                best_def = def_
+
+        # Estimate FOV from the affine coefficients: pixel scale in
+        # radians/pixel from the Jacobian of the (px → tangent-plane) map.
+        est_fov = 0.0
+        if best_residual <= 1.0:
+            # Pixel scale ≈ sqrt(abc[0]^2 + def_[0]^2) rad/px in x direction
+            sx = math.sqrt(float(best_abc[0]) ** 2 + float(best_def[0]) ** 2)
+            est_fov = math.degrees(2 * math.atan(sx * img_width / 2))
 
         success = best_residual <= 1.0
         reason = ""
@@ -378,6 +391,7 @@ def _single_trial(
             consensus=consensus,
             confidence=confidence,
             failure_reason=reason,
+            fov_deg=est_fov,
         )
     else:
         # Fall back to top tile center

@@ -307,6 +307,36 @@ def _run_solve(args: argparse.Namespace) -> None:
         print(f"  Consensus stars: {result.n_consensus}")
         print(f"  Fit residual: {result.residual:.4f}")
         print(f"  Confidence (peak/median vote): {result.confidence:.1f}")
+
+        # Annotated output
+        output_path = args.output
+        if output_path is None:
+            output_path = os.path.splitext(args.image)[0] + "_solved.png"
+        from .annotate import annotate_image, estimate_roll
+        import math as _math
+
+        fov = result.fov_deg if result.fov_deg > 0 else 40.0
+        print(f"  FOV estimate: {fov:.1f}°")
+
+        # Estimate roll by matching detections to projected catalog
+        print("Estimating roll for overlay...")
+        roll = estimate_roll(
+            catalog, stars,
+            result.ra_rad, result.dec_rad,
+            fov_deg=fov,
+            img_width=w, img_height=h,
+        )
+        print(f"  Roll: {_math.degrees(roll):.1f}°")
+
+        annotated = annotate_image(
+            image, catalog,
+            ra_rad=result.ra_rad,
+            dec_rad=result.dec_rad,
+            roll_rad=roll,
+            fov_deg=fov,
+        )
+        cv2.imwrite(output_path, annotated)
+        print(f"Annotated image: {output_path}")
     else:
         print("\nSolve failed.")
         print(f"  Quads: {result.n_quads}, Consensus: {result.n_consensus}")
