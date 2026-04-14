@@ -44,6 +44,41 @@ class SolveResult:
     residual: float = float("inf")  # Tangent-plane fit residual
     n_consensus: int = 0         # Number of consensus star correspondences
     consensus: dict[int, int] | None = None  # detected_idx → catalog HIP
+    confidence: float = 0.0      # Peak-vote / median-vote ratio (higher = sharper winner)
+    failure_reason: str = ""     # Human-readable reason when success=False
+
+
+def _filter_outlier_bright(
+    stars: list[ProjectedStar],
+    sigma: float = 2.0,
+) -> tuple[list[ProjectedStar], int]:
+    """Drop stars that are much brighter than the rest.
+
+    A star with mag that is `sigma` stddevs brighter than the median of the
+    NEXT-brightest group is treated as a likely planet / saturated artifact
+    and removed. Returns the filtered star list and the drop count.
+
+    Works in instrumental-magnitude units: smaller mag = brighter. We compare
+    the brightest star's mag to the distribution of the remaining mags.
+    """
+    if len(stars) < 6:
+        return stars, 0
+    by_bright = sorted(stars, key=lambda s: s.mag)
+    # Look at the top-5 brightest and see if any are outliers compared to
+    # the distribution from rank 5 onward (the "typical" star mags).
+    ref = np.array([s.mag for s in by_bright[5:25]], dtype=np.float64)
+    if len(ref) < 4:
+        return stars, 0
+    ref_mean = float(ref.mean())
+    ref_std = float(ref.std() + 1e-6)
+    drop = set()
+    for s in by_bright[:5]:
+        # s.mag brighter than ref_mean by > sigma * ref_std ?
+        if (ref_mean - s.mag) > sigma * ref_std:
+            drop.add(id(s))
+    if not drop:
+        return stars, 0
+    return [s for s in stars if id(s) not in drop], len(drop)
 
 
 @torch.no_grad()
@@ -152,7 +187,10 @@ def _single_trial(
     vote_tile_ids = sky_index.tile_id[flat_idx]
 
     if len(tile_ra) < 3:
-        return SolveResult(success=False, n_quads=len(feats))
+        return SolveResult(
+            success=False, n_quads=len(feats),
+            failure_reason="too few tile votes after consensus filtering",
+        )
 
     vote_weights = np.clip(flat_scores, 0.0, None).astype(np.float64)
 
@@ -191,6 +229,16 @@ def _single_trial(
     n_cand = min(n_candidates, len(unique_tiles))
     top_tile_indices = np.argsort(tile_scores_arr)[::-1][:n_cand]
     n_cluster = tile_scores_arr[top_tile_indices[0]]
+
+    # Confidence: ratio of peak votes to the median of non-peak tile scores.
+    # Strong solves have a sharp winner (ratio >> 1); random accumulation on
+    # real images produces a flat distribution (ratio ~ 1).
+    if len(tile_scores_arr) > 3:
+        non_peak = np.delete(tile_scores_arr, top_tile_indices[0])
+        median_other = float(np.median(non_peak))
+        confidence = float(n_cluster) / max(median_other, 1e-6)
+    else:
+        confidence = 1.0
 
     # --- Affine tangent-plane refinement ---
     hip_to_idx = catalog.hip_lookup()
@@ -273,8 +321,21 @@ def _single_trial(
                 best_ra = ref_ra
                 best_dec = ref_dec
 
+        success = best_residual <= 1.0
+        reason = ""
+        if not success:
+            if confidence < 2.0:
+                reason = (
+                    f"flat vote distribution (peak/median={confidence:.2f}); "
+                    f"likely outside index FOV coverage or too many non-catalog sources"
+                )
+            else:
+                reason = (
+                    f"sharp vote peak but fit residual {best_residual:.3f} > 1.0; "
+                    f"consensus stars may not match the pointed region"
+                )
         return SolveResult(
-            success=best_residual <= 1.0,
+            success=success,
             ra_rad=best_ra,
             dec_rad=best_dec,
             ra_deg=math.degrees(best_ra),
@@ -284,6 +345,8 @@ def _single_trial(
             residual=best_residual,
             n_consensus=len(px_list),
             consensus=consensus,
+            confidence=confidence,
+            failure_reason=reason,
         )
     else:
         # Fall back to top tile center
@@ -302,6 +365,7 @@ def _single_trial(
             n_votes=float(n_cluster),
             residual=float("inf"),
             n_consensus=0,
+            confidence=confidence,
         )
 
 
@@ -340,6 +404,8 @@ def solve(
     n_trials: int = 1,
     mag_jitter: float = 0.0,
     seed: int = 0,
+    reject_outlier_bright: bool = True,
+    outlier_sigma: float = 2.5,
 ) -> SolveResult:
     """Solve for sky coordinates given detected stars.
 
@@ -365,6 +431,13 @@ def solve(
     model.eval()
     rng = np.random.default_rng(seed)
 
+    # Outlier-bright rejection: a detection that's >sigma stddevs brighter
+    # than the rest is likely a planet, satellite, or saturated artifact.
+    # Including it in top-N wastes ~27% of the quad budget on false matches.
+    n_dropped = 0
+    if reject_outlier_bright:
+        stars, n_dropped = _filter_outlier_bright(stars, sigma=outlier_sigma)
+
     best_result = SolveResult(success=False)
 
     for trial in range(n_trials):
@@ -387,6 +460,9 @@ def solve(
 
         # Early exit if we got a good solve
         if result.success and result.residual < 0.01:
-            return result
+            best_result = result
+            break
 
+    if n_dropped > 0 and best_result.failure_reason:
+        best_result.failure_reason += f" (dropped {n_dropped} outlier-bright detections)"
     return best_result

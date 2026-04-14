@@ -306,9 +306,13 @@ def _run_solve(args: argparse.Namespace) -> None:
         print(f"  Quads: {result.n_quads}, Votes: {result.n_votes:.0f}")
         print(f"  Consensus stars: {result.n_consensus}")
         print(f"  Fit residual: {result.residual:.4f}")
+        print(f"  Confidence (peak/median vote): {result.confidence:.1f}")
     else:
         print("\nSolve failed.")
         print(f"  Quads: {result.n_quads}, Consensus: {result.n_consensus}")
+        print(f"  Confidence (peak/median vote): {result.confidence:.2f}")
+        if result.failure_reason:
+            print(f"  Reason: {result.failure_reason}")
 
 
 def _run_compare(args: argparse.Namespace) -> None:
