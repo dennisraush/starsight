@@ -263,7 +263,6 @@ def _single_trial(
         c_dec = np.array(cat_dec_list)
         img_cx = img_width / 2.0
         img_cy = img_height / 2.0
-        A = np.column_stack([px_arr, np.ones(len(px_arr))])
 
         best_residual = float("inf")
         best_ra = 0.0
@@ -283,17 +282,49 @@ def _single_trial(
             cos_dra = np.cos(dra)
             D = sin_dec0 * sin_cd + cos_dec0 * cos_cd * cos_dra
             D = np.maximum(D, 1e-10)
-            xi = cos_cd * np.sin(dra) / D
-            eta = (sin_cd * cos_dec0 - cos_cd * sin_dec0 * cos_dra) / D
+            xi_full = cos_cd * np.sin(dra) / D
+            eta_full = (sin_cd * cos_dec0 - cos_cd * sin_dec0 * cos_dra) / D
+
+            # RANSAC: sample minimal 3-point subsets, fit affine tangent-plane,
+            # count inliers, keep model with most inliers, then refit on all
+            # inliers. Handles non-catalog detections with random HIPs.
+            n_pts = len(px_arr)
+            inlier_threshold = 0.05  # radians on tangent plane
+            best_inlier_count = 0
+            best_inlier_mask = np.ones(n_pts, dtype=bool)
+            ransac_iters = min(200, n_pts * (n_pts - 1) * (n_pts - 2) // 6)
+            rng_ransac = np.random.default_rng(42)
+
+            for _ in range(ransac_iters):
+                sample = rng_ransac.choice(n_pts, size=3, replace=False)
+                A_s = np.column_stack([px_arr[sample], np.ones(3)])
+                abc_s, _, _, _ = np.linalg.lstsq(A_s, xi_full[sample], rcond=None)
+                def_s, _, _, _ = np.linalg.lstsq(A_s, eta_full[sample], rcond=None)
+
+                A_all = np.column_stack([px_arr, np.ones(n_pts)])
+                xi_p = A_all @ abc_s
+                eta_p = A_all @ def_s
+                err = np.sqrt((xi_p - xi_full) ** 2 + (eta_p - eta_full) ** 2)
+                inliers = err < inlier_threshold
+                n_in = int(inliers.sum())
+                if n_in > best_inlier_count:
+                    best_inlier_count = n_in
+                    best_inlier_mask = inliers
+
+            # Refit on all inliers
+            idx = np.nonzero(best_inlier_mask)[0]
+            if len(idx) < 3:
+                idx = np.arange(n_pts)
+            A = np.column_stack([px_arr[idx], np.ones(len(idx))])
+            xi = xi_full[idx]
+            eta = eta_full[idx]
 
             abc, _, _, _ = np.linalg.lstsq(A, xi, rcond=None)
             def_, _, _, _ = np.linalg.lstsq(A, eta, rcond=None)
 
             xi_pred = A @ abc
             eta_pred = A @ def_
-            residual = float(np.sqrt(
-                np.mean((xi_pred - xi) ** 2 + (eta_pred - eta) ** 2)
-            ))
+            residual = float(np.sqrt(((xi_pred - xi) ** 2 + (eta_pred - eta) ** 2).mean()))
 
             if residual < best_residual:
                 best_residual = residual

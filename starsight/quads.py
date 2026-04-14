@@ -126,7 +126,7 @@ def build_features(positions: np.ndarray, mags: np.ndarray) -> np.ndarray:
       [0:8]   - 4 x (x, y) canonical positions
       [8:12]  - 4 magnitudes (normalized: subtract mean, divide by range)
       [12:18] - 6 pairwise distances (from canonical positions)
-      [18:24] - 6 pairwise magnitude differences (absolute)
+      [18:24] - 6 pairwise magnitude differences (normalized by within-quad range)
     """
     features = np.zeros(24, dtype=np.float32)
 
@@ -144,11 +144,13 @@ def build_features(positions: np.ndarray, mags: np.ndarray) -> np.ndarray:
     # Pairwise distances in canonical space
     features[12:18] = _pairwise_distances(positions).astype(np.float32)
 
-    # Pairwise magnitude differences (absolute)
+    # Pairwise magnitude differences (normalized by within-quad range)
     idx = 18
     for i, j in combinations(range(4), 2):
         features[idx] = abs(mags[i] - mags[j])
         idx += 1
+    if mag_range > 1e-6:
+        features[18:24] /= mag_range
 
     return features
 
@@ -288,10 +290,10 @@ def extract_features_batch(
     # [12:18] pairwise distances (already computed and normalized)
     features[:, 12:18] = pw_dist
 
-    # [18:24] pairwise magnitude differences (absolute)
+    # [18:24] pairwise magnitude differences (normalized by within-quad range)
     features[:, 18:24] = np.abs(
         all_mag[:, _PAIR_I] - all_mag[:, _PAIR_J]
-    )
+    ) / mag_range_safe[:, None]
 
     # Gather IDs in brightness order
     hyg_ids = hyg[combos]  # (Q, 4)
@@ -405,7 +407,7 @@ def extract_features_batch_all_perms(
     features[:, 12:18] = pw_dist
     features[:, 18:24] = np.abs(
         all_mag[:, _PAIR_I] - all_mag[:, _PAIR_J]
-    )
+    ) / mag_range_safe[:, None]
 
     hyg_ids = hyg[perm_combos]
     hip_ids = hip[perm_combos]
