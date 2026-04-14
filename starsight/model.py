@@ -310,7 +310,7 @@ class QuadPairDataset(Dataset):
         catalog: parse.StarCatalog,
         pairs_per_epoch: int = 10000,
         top_n: int = 15,
-        fov_range: tuple[float, float] = (5.0, 90.0),
+        fov_range: tuple[float, float] = (15.0, 90.0),
         seed: int | None = None,
         n_workers: int = 0,
         mag_noise: float = 0.3,
@@ -462,7 +462,7 @@ class TrainConfig:
     # Ramps from 0 to this value over training to avoid early instability.
     hard_negative_fraction: float = 0.5
     top_n: int = 15
-    fov_range: tuple[float, float] = (5.0, 90.0)
+    fov_range: tuple[float, float] = (15.0, 90.0)
     embed_dim: int = 32
     hidden_dim: int = 128
     # Input noise/dropout for regularization

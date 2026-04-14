@@ -67,7 +67,7 @@ class SyntheticImage:
 
 def random_params(
     rng: np.random.Generator | None = None,
-    fov_range: tuple[float, float] = (5.0, 90.0),
+    fov_range: tuple[float, float] = (15.0, 90.0),
     width: int = 1280,
     height: int = 960,
     distortion: bool = True,
@@ -268,16 +268,26 @@ def render(
 
     Stars are drawn as Gaussian PSFs with magnitude-scaled peak intensity.
     Background and read noise are added.
+
+    The flux scaling is calibrated so that a mag-0 star produces a peak
+    intensity of ~220 (near but not at saturation), and stars ~5 magnitudes
+    fainter are still visible above typical noise levels.
     """
     rng = rng or np.random.default_rng()
 
     image = np.full((params.height, params.width), background, dtype=np.float64)
 
+    # Calibrate: we want mag=0 → peak ≈ 220, mag=5 → peak ≈ 2.2
+    # flux = 10^(-0.4 * mag), so mag=0 → flux=1, mag=5 → flux=0.01
+    # With gain=220: peak(mag=0) = 220, peak(mag=5) = 2.2
+    gain = 220.0
+    max_peak = 255 - background
+
     # Draw each star as a small Gaussian patch
     patch_radius = int(math.ceil(psf_sigma * 4))
     for star in stars:
-        flux = _mag_to_flux(star.mag, zero_point=-1.0)
-        peak = min(flux * 80, 255 - background)  # scale flux to pixel intensity
+        flux = _mag_to_flux(star.mag, zero_point=0.0)
+        peak = min(flux * gain, max_peak)
         if peak < 0.5:
             continue
 

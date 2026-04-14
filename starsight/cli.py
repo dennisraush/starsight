@@ -30,7 +30,7 @@ def _add_train_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--no-anneal", action="store_true", help="Disable temperature annealing, use fixed --temperature")
     p.add_argument("--hard-negative-fraction", type=float, default=0.5, help="Fraction of easy negatives to suppress (default: 0.5)")
     p.add_argument("--top-n", type=int, default=15, help="Brightest N stars for quad generation (default: 15)")
-    p.add_argument("--fov-min", type=float, default=5.0, help="Minimum FOV in degrees (default: 5.0)")
+    p.add_argument("--fov-min", type=float, default=15.0, help="Minimum FOV in degrees (default: 15.0)")
     p.add_argument("--fov-max", type=float, default=90.0, help="Maximum FOV in degrees (default: 90.0)")
     p.add_argument("--embed-dim", type=int, default=32, help="Embedding dimensionality (default: 32)")
     p.add_argument("--hidden-dim", type=int, default=128, help="Hidden layer width (default: 128)")
@@ -82,6 +82,28 @@ def _add_evaluate_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--hidden-dim", type=int, default=128, help="Hidden layer width (default: 128)")
     p.add_argument("--device", default="auto", help="Torch device (default: auto)")
     p.add_argument("--output-dir", default="eval_out", help="Output directory for plots (default: eval_out)")
+
+
+def _add_solve_parser(subparsers: argparse._SubParsersAction) -> None:
+    p = subparsers.add_parser(
+        "solve",
+        help="Plate-solve a real image of the night sky",
+        description="Detect stars in a photograph, match against the sky index, "
+                    "and report the solved sky coordinates.",
+    )
+    p.add_argument("image", help="Path to input image (JPG, PNG, etc.)")
+    p.add_argument("--checkpoint", default="quad_embedder.pt", help="Model checkpoint (default: quad_embedder.pt)")
+    p.add_argument("--index", default="sky_index", help="Sky index prefix (default: sky_index)")
+    p.add_argument("--embed-dim", type=int, default=32, help="Embedding dimensionality (default: 32)")
+    p.add_argument("--hidden-dim", type=int, default=128, help="Hidden layer width (default: 128)")
+    p.add_argument("--device", default="auto", help="Torch device (default: auto)")
+    p.add_argument("--top-n", type=int, default=15, help="Brightest N stars for quads (default: 15)")
+    p.add_argument("--max-stars", type=int, default=200, help="Max detected stars (default: 200)")
+    p.add_argument("--detection-sigma", type=float, default=4.0, help="Detection threshold sigma (default: 4.0)")
+    p.add_argument("--n-trials", type=int, default=10, help="Number of solve attempts with magnitude jitter (default: 10)")
+    p.add_argument("--mag-jitter", type=float, default=0.5, help="Magnitude jitter std per trial (default: 0.5)")
+    p.add_argument("--debug", action="store_true", help="Save detection debug image")
+    p.add_argument("--output", "-o", default=None, help="Output annotated image path")
 
 
 def _add_compare_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -204,6 +226,91 @@ def _run_evaluate(args: argparse.Namespace) -> None:
     run_all(catalog, model, checkpoint=args.checkpoint, index_path=args.index)
 
 
+def _run_solve(args: argparse.Namespace) -> None:
+    import os
+    import cv2
+    import torch
+    from . import parse
+    from .model import QuadEmbedder
+    from .build_index import load_index
+    from .detection import detect_stars, detect_and_visualize, DetectionParams
+    from .solve import solve
+
+    # Load image
+    image = cv2.imread(args.image)
+    if image is None:
+        print(f"Error: cannot read image '{args.image}'")
+        sys.exit(1)
+    h, w = image.shape[:2]
+    print(f"Image: {args.image} ({w}x{h})")
+
+    # Detection
+    det_params = DetectionParams(
+        detection_sigma=args.detection_sigma,
+        min_separation_px=10,
+        min_fwhm=1.2,
+        max_fwhm=15.0,
+        max_ellipticity=0.5,
+        edge_margin=15,
+    )
+
+    if args.debug:
+        stars, debug_img = detect_and_visualize(
+            image, params=det_params, max_stars=args.max_stars
+        )
+        debug_path = os.path.splitext(args.image)[0] + "_detection.png"
+        cv2.imwrite(debug_path, debug_img)
+        print(f"Detection debug: {debug_path}")
+    else:
+        stars = detect_stars(image, params=det_params, max_stars=args.max_stars)
+
+    print(f"Detected {len(stars)} stars")
+    if len(stars) < 4:
+        print("Error: too few stars detected for plate solving")
+        sys.exit(1)
+
+    # Load model
+    print(f"Loading model from {args.checkpoint}")
+    model = QuadEmbedder(embed_dim=args.embed_dim, hidden=args.hidden_dim)
+    state = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    model.load_state_dict(state)
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
+    model = model.to(device)
+
+    # Load index
+    print(f"Loading index from {args.index}")
+    sky_index = load_index(args.index)
+    sky_index.ensure_fast_index()
+    print(f"  {sky_index.size:,} vectors")
+
+    # Load catalog
+    catalog = parse.load()
+
+    # Solve
+    print("Solving...")
+    result = solve(
+        stars, model, sky_index, catalog,
+        img_width=w, img_height=h,
+        top_n=args.top_n,
+        n_trials=args.n_trials,
+        mag_jitter=args.mag_jitter,
+    )
+
+    if result.success:
+        print(f"\nSolved!")
+        print(f"  RA  = {result.ra_deg:>8.3f}° ({result.ra_deg / 15:.4f}h)")
+        print(f"  DEC = {result.dec_deg:>+8.3f}°")
+        print(f"  Quads: {result.n_quads}, Votes: {result.n_votes:.0f}")
+        print(f"  Consensus stars: {result.n_consensus}")
+        print(f"  Fit residual: {result.residual:.4f}")
+    else:
+        print("\nSolve failed.")
+        print(f"  Quads: {result.n_quads}, Consensus: {result.n_consensus}")
+
+
 def _run_compare(args: argparse.Namespace) -> None:
     from .evaluate import compare_reports
     compare_reports(*args.reports)
@@ -219,6 +326,7 @@ def main() -> None:
     _add_train_parser(subparsers)
     _add_build_index_parser(subparsers)
     _add_evaluate_parser(subparsers)
+    _add_solve_parser(subparsers)
     _add_compare_parser(subparsers)
 
     args = parser.parse_args()
@@ -229,6 +337,8 @@ def main() -> None:
         _run_build_index(args)
     elif args.command == "evaluate":
         _run_evaluate(args)
+    elif args.command == "solve":
+        _run_solve(args)
     elif args.command == "compare":
         _run_compare(args)
 
