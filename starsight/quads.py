@@ -165,14 +165,22 @@ def extract_features_batch(
     top_n: int = 15,
     max_quads: int | None = None,
     rng: np.random.Generator | None = None,
+    random_perm: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Vectorized quad feature extraction — fast path for training.
+
+    Parameters
+    ----------
+    random_perm : if True, each quad is canonicalized with a random permutation
+        of its 4 stars rather than brightness order. Used as a training-time
+        augmentation so the model learns an embedding invariant to star
+        ordering (needed when saturation scrambles the brightness ranking).
 
     Returns
     -------
     features : (Q, 24) float32 — feature vectors for each quad
-    hyg_ids  : (Q, 4) int32 — HYG IDs per quad (brightest-first)
-    hip_ids  : (Q, 4) int32 — HIP IDs per quad (brightest-first)
+    hyg_ids  : (Q, 4) int32 — star IDs in the order used for canonicalization
+    hip_ids  : (Q, 4) int32 — same order as hyg_ids
 
     All arrays are empty (Q=0) if fewer than 4 stars available.
     """
@@ -209,13 +217,20 @@ def extract_features_batch(
 
     # --- Batch canonicalize ---
 
-    # Sort each quad by brightness (ascending mag = brightest first)
-    bright_order = np.argsort(all_mag, axis=1)  # (Q, 4)
     qi = np.arange(Q)[:, None]  # (Q, 1) for advanced indexing
 
-    all_pos = all_pos[qi, bright_order]  # (Q, 4, 2)
-    all_mag = all_mag[qi, bright_order]  # (Q, 4)
-    combos = combos[qi, bright_order]    # (Q, 4) — reorder star indices too
+    if random_perm:
+        # Random permutation per quad (training augmentation).
+        rng_local = rng or np.random.default_rng()
+        perm_idx = rng_local.integers(0, 24, size=Q)
+        order = _ALL_PERMS[perm_idx]  # (Q, 4)
+    else:
+        # Sort each quad by brightness (ascending mag = brightest first)
+        order = np.argsort(all_mag, axis=1)  # (Q, 4)
+
+    all_pos = all_pos[qi, order]  # (Q, 4, 2)
+    all_mag = all_mag[qi, order]  # (Q, 4)
+    combos = combos[qi, order]    # (Q, 4) — reorder star indices too
 
     # 1. Translate centroid to origin
     centroids = all_pos.mean(axis=1, keepdims=True)  # (Q, 1, 2)

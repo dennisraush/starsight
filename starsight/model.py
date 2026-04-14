@@ -199,6 +199,7 @@ def _generate_scene_pairs(
     max_jitter_px: float = 5.0,
     distortion_scale: float = 1.0,
     reflect_prob: float = 0.3,
+    perm_aug_prob: float = 0.5,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """Generate matched quad feature pairs from two views of the same sky.
 
@@ -253,8 +254,12 @@ def _generate_scene_pairs(
     # Apply magnitude noise to View B
     stars_b = _apply_magnitude_noise(result_b.stars, mag_noise, rng)
 
+    # Randomly apply permutation augmentation to View B so the model learns
+    # ordering invariance (important for saturated stars whose detected mag
+    # order is unreliable).
+    use_perm_aug = rng.random() < perm_aug_prob
     feats_b, _, hips_b = quads.extract_features_batch(
-        stars_b, top_n=top_n,
+        stars_b, top_n=top_n, rng=rng, random_perm=use_perm_aug,
     )
     if len(feats_b) < 2:
         return []
