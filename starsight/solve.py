@@ -274,6 +274,7 @@ def _single_trial(
         img_cy = img_height / 2.0
 
         best_residual = float("inf")
+        best_inliers = 0
         best_ra = 0.0
         best_dec = 0.0
         best_abc = np.zeros(3)
@@ -338,9 +339,17 @@ def _single_trial(
             xi_pred = A @ abc
             eta_pred = A @ def_
             residual = float(np.sqrt(((xi_pred - xi) ** 2 + (eta_pred - eta) ** 2).mean()))
+            n_inliers = len(idx)
 
-            if residual < best_residual:
+            # Rank by inlier count first, residual as tiebreaker. A 3-inlier
+            # refit always has residual~0 (6-param affine on 3 points is
+            # exact), so residual alone biases toward degenerate fits.
+            better = (n_inliers > best_inliers) or (
+                n_inliers == best_inliers and residual < best_residual
+            )
+            if better:
                 best_residual = residual
+                best_inliers = n_inliers
 
                 xi_c = abc[0] * img_cx + abc[1] * img_cy + abc[2]
                 eta_c = def_[0] * img_cx + def_[1] * img_cy + def_[2]
@@ -372,22 +381,40 @@ def _single_trial(
         # Estimate FOV from the affine coefficients: pixel scale in
         # radians/pixel from the Jacobian of the (px → tangent-plane) map.
         est_fov = 0.0
-        if best_residual <= 1.0:
-            # Pixel scale ≈ sqrt(abc[0]^2 + def_[0]^2) rad/px in x direction
-            sx = math.sqrt(float(best_abc[0]) ** 2 + float(best_def[0]) ** 2)
-            est_fov = math.degrees(2 * math.atan(sx * img_width / 2))
+        # Pixel scale ≈ sqrt(abc[0]^2 + def_[0]^2) rad/px in x direction
+        sx = math.sqrt(float(best_abc[0]) ** 2 + float(best_def[0]) ** 2)
+        est_fov = math.degrees(2 * math.atan(sx * img_width / 2))
 
-        success = best_residual <= 1.0
+        # Success criteria: require enough RANSAC inliers AND a plausible
+        # FOV. The index only covers scales 5°-80°; a fit that reports ~180°
+        # is a degenerate 3-point affine on bogus correspondences.
+        min_inliers = 5
+        fov_min, fov_max = 3.0, 120.0
+        success = (
+            best_inliers >= min_inliers
+            and fov_min <= est_fov <= fov_max
+            and best_residual <= 0.05
+        )
         reason = ""
         if not success:
-            if confidence < 2.0:
+            if best_inliers < min_inliers:
+                reason = (
+                    f"only {best_inliers} RANSAC inliers (need {min_inliers}); "
+                    f"consensus correspondences don't agree on a single pointing"
+                )
+            elif not (fov_min <= est_fov <= fov_max):
+                reason = (
+                    f"implausible FOV {est_fov:.1f}° (index covers 5°-80°); "
+                    f"likely a degenerate fit on too-few inliers"
+                )
+            elif confidence < 2.0:
                 reason = (
                     f"flat vote distribution (peak/median={confidence:.2f}); "
                     f"likely outside index FOV coverage or too many non-catalog sources"
                 )
             else:
                 reason = (
-                    f"sharp vote peak but fit residual {best_residual:.3f} > 1.0; "
+                    f"fit residual {best_residual:.3f} > 0.05; "
                     f"consensus stars may not match the pointed region"
                 )
         return SolveResult(
@@ -516,7 +543,13 @@ def solve(
             top_n, k_neighbors, n_candidates, merge_radius_deg,
         )
 
-        if result.residual < best_result.residual:
+        # Prefer successful results; among equals, more consensus + lower
+        # residual wins. A trial that produces a degenerate 3-point affine
+        # (residual~0, bogus FOV) must not outrank a genuine fit.
+        def _score(r: SolveResult) -> tuple:
+            return (int(r.success), r.n_consensus, -r.residual)
+
+        if _score(result) > _score(best_result):
             best_result = result
 
         # Early exit if we got a good solve
