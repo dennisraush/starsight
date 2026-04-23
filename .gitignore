@@ -10,6 +10,18 @@ eval_out/
 models/*.pt
 *.pt
 
+# Built sky indices (rebuild locally — too large for GitHub)
+sky_index*.faiss
+sky_index*.npz
+*.xyls
+
+# Claude Code local settings
+.claude/
+
+# Local diagnostic scripts and test images
+scripts/
+tests/real_images/
+
 # Python
 __pycache__/
 *.pyc

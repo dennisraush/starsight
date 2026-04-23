@@ -1,0 +1,438 @@
+\documentclass[12pt]{article}
+\usepackage{fullpage}
+\usepackage{fancyhdr}
+\usepackage[headsep=1cm,total={6.5in, 8.5in}]{geometry}
+\usepackage{amsmath,amssymb, amsthm}
+\usepackage{microtype}
+\usepackage{setspace}
+\usepackage{float}
+\usepackage[labelfont=bf]{caption}
+\usepackage{natbib}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\bibliographystyle{agsm}
+
+\newcommand{\codename}{Dennis Raush}
+\newcommand{\settitle}{starsight: Blind Plate Solving via Learned Quad Embeddings}
+\newcommand{\pagetitle}{starsight whitepaper}
+\newcommand{\B}{\mathbb{B}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\V}{\mathbb{V}}
+\newcommand{\cov}{\mathrm{Cov}}
+\newcommand{\se}{\mathrm{se}}
+\newcommand{\MLE}{\mathrm{MLE}}
+\newcommand{\bigO}{\mathcal{O}}
+\newcommand{\U}{\mathcal{U}}
+\newcommand{\prob}{\mathbb{P}}
+\newcommand\given[1][]{\:#1\vert\:}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\DeclareMathOperator*{\argmin}{arg\,min}
+
+\title{\textbf{\settitle}}
+\author{\codename}
+
+\begin{document}
+\thispagestyle{empty}
+\maketitle
+\pagestyle{fancy}\lhead{Name: \codename}\chead{\pagetitle}\rhead{\today}
+\doublespacing
+
+\section{Introduction}
+
+Blind astrometric plate solving is the problem of recovering the celestial
+pointing, orientation, and angular scale of an image of the night sky with
+no prior information about where the camera was pointed, how wide its field
+of view was, or how it was rolled.  The classical solution, as deployed by
+\texttt{astrometry.net}, relies on geometric hashing of four-star
+``asterisms'' (quads) using a hand-crafted, rotation- and scale-invariant
+code~\citep{Lang2010}.  \texttt{starsight} revisits this pipeline by
+replacing the hand-crafted geometric hash with a \emph{learned} embedding
+trained with metric learning, retaining the voting-based retrieval and
+least-squares refinement stages of the classical approach.
+
+The motivation for a learned embedding is twofold.  First, a neural
+encoder can absorb observation-level nuisances (centroid jitter,
+photometric noise, barrel distortion, saturation-induced re-ordering of
+bright stars) that classical hashes cannot represent directly: the
+network is trained to map two observations of the same physical asterism
+to nearby points in embedding space regardless of the specific camera
+realisation.  Second, the embedding is scale-invariant by construction,
+which allows a single index to cover a wide range of fields of view
+without blowing up in size.
+
+This document describes the exact implementation of \texttt{starsight}
+as it exists in the reference repository.  We cover preprocessing and
+source extraction, quad construction and canonicalization, the
+architecture and training of the embedding network, sky-index
+construction, online voting with consensus filtering, and the final
+tangent-plane refinement that recovers a full WCS.
+
+\section{Implementation}\label{sec:implementation}
+
+The pipeline has five stages that correspond directly to modules in the
+codebase: star detection (\texttt{detection.py}), quad construction and
+canonicalization (\texttt{quads.py}), embedding (\texttt{model.py}),
+coarse matching via an index (\texttt{build\_index.py}), and fine
+refinement embedded inside the solver (\texttt{solve.py}).
+
+\subsection{Preprocessing}\label{sec:preprocessing}
+
+The input to the pipeline is a raw photograph.  It is first converted to
+grayscale using luminance weights (0.299R, 0.587G, 0.114B for BGR
+input).  Background subtraction is performed by a morphological opening
+of the luminance image with a large elliptical structuring element whose
+size is controlled by \texttt{bg\_block\_size} (default 64).  The
+opening removes point sources while preserving low-frequency structure
+such as sky glow, vignetting, and cloud cover; the result is smoothed
+with a Gaussian and subtracted from the luminance image to produce a
+background-flat residual.
+
+Local noise is estimated blockwise from the residual using the median
+absolute deviation (MAD) scaled to a Gaussian-equivalent standard
+deviation, $\sigma \approx 1.4826 \cdot \mathrm{MAD}$.  The per-block
+$\sigma$ map is smoothed with a Gaussian of the same kernel size and
+clipped at a minimum of one intensity unit to avoid division by zero in
+bright regions.
+
+Source extraction is a matched-filter detector.  The residual is
+convolved with a Gaussian of the expected PSF width
+(\texttt{psf\_sigma}, default 2\,px) so that genuine PSF-shaped sources
+are boosted relative to uncorrelated noise.  A local-maximum filter
+produces candidate peaks, which are thresholded at
+$\max(\tau \sigma_\mathrm{filt}, I_\mathrm{min})$ with
+$\tau = 5$ and $I_\mathrm{min} = 10$ by default.  Peaks are sorted
+brightest-first and passed through a non-maximum-suppression step that
+discards any peak within \texttt{min\_separation\_px} of a brighter one.
+
+Each surviving peak is then refined and measured.  Centroids are
+computed as intensity-weighted first moments in a small window around
+the peak.  Shape statistics (FWHM and ellipticity) are computed from the
+second moments of the local intensity distribution; the eigenvalues
+$\lambda_1 \geq \lambda_2$ of the 2$\times$2 moment matrix yield
+$\mathrm{FWHM} = 2.355 \sqrt[4]{\lambda_1 \lambda_2}$ and
+$\mathrm{ellipticity} = 1 - \sqrt{\lambda_2/\lambda_1}$.  Candidates
+outside the configured FWHM range or with ellipticity above 0.6 are
+rejected as hot pixels, cosmic rays, or trailed sources.
+
+Instrumental photometry uses a circular aperture of radius
+\texttt{aperture\_radius} with a local sky estimate taken as the median
+of a surrounding annulus (\texttt{annulus\_inner},
+\texttt{annulus\_outer}).  The aperture flux $F$ is converted to an
+instrumental magnitude $m = -2.5 \log_{10} F$ with an arbitrary zero
+point; only the relative ordering and differences are used downstream.
+Finally the detector returns the top \texttt{max\_stars}
+(default 200) brightest detections as \texttt{ProjectedStar} records
+carrying $(x, y, m)$ and a sequential identifier.
+
+\subsection{Quad formation and canonicalization}\label{sec:quads}
+
+A \emph{quad} is an ordered 4-tuple of detections.  Quads are
+constructed from the top $N = 15$ detections by magnitude.  In
+principle this yields $\binom{15}{4} = 1365$ quads per image; the
+batch-vectorised routine \texttt{extract\_features\_batch} enumerates
+all of them at query time (with optional subsampling during training).
+Restricting to the 15 brightest sources keeps quad combinatorics
+manageable and ensures that the features the network sees are dominated
+by stars likely to exist in the catalog.
+
+Each quad is canonicalized to a frame that is invariant to translation,
+scale, and rotation.  Let $\{\mathbf{p}_i\}_{i=1}^4 \subset \mathbb{R}^2$
+be the pixel positions of the four stars and $\{m_i\}$ their magnitudes.
+The canonicalization proceeds in three steps:
+
+\begin{enumerate}
+\item \textbf{Order by brightness.} Sort so that $m_0 \leq m_1 \leq m_2
+\leq m_3$, i.e.~star 0 is the brightest.
+\item \textbf{Translate and scale.}  Subtract the centroid and divide
+by the largest pairwise distance:
+\[
+\mathbf{p}'_i = \frac{\mathbf{p}_i - \bar{\mathbf{p}}}
+{\max_{j<k}\lVert \mathbf{p}_j - \mathbf{p}_k \rVert}.
+\]
+This makes the embedding \emph{scale-invariant}, which in turn means
+the FAISS index does not need separate entries per FOV.
+\item \textbf{Rotate.}  Rotate so that the brightest star lies on the
+positive $x$-axis:
+\[
+\mathbf{p}''_i = R(-\theta_0)\mathbf{p}'_i,
+\quad \theta_0 = \operatorname{atan2}(p'_{0,y}, p'_{0,x}).
+\]
+\end{enumerate}
+
+Quads whose largest pairwise distance is below $10^{-8}$ are discarded
+as degenerate.  Reflection is not removed analytically; instead the
+network is trained to be approximately reflection-invariant via a
+reflection augmentation described in Section~\ref{sec:training}.
+
+From the canonical configuration we build a 24-dimensional feature
+vector:
+\[
+\mathbf{f} = \Big[\,
+\underbrace{(x''_i, y''_i)_{i=0}^{3}}_{8\text{ dims}},\;
+\underbrace{\tilde{m}_i}_{4\text{ dims}},\;
+\underbrace{d_{jk}}_{6\text{ dims}},\;
+\underbrace{|m_j - m_k|/\Delta m}_{6\text{ dims}}
+\,\Big],
+\]
+where $\tilde{m}_i = (m_i - \bar{m}) / \Delta m$,
+$\Delta m = \max_i m_i - \min_i m_i$, and the pairwise terms iterate
+over the six combinations of $\{0,1,2,3\}$.  The canonical positions
+already determine the pairwise distances, but including both gives the
+MLP a direct view of the invariants it should preserve.
+
+For query time the module exposes an additional variant,
+\texttt{extract\_features\_batch\_all\_perms}, which emits every one of
+the $4! = 24$ orderings of each underlying quad rather than relying on
+the observed brightness ranking.  This protects against saturation: in
+a real image the four brightest catalog stars in an asterism may have
+similar, possibly clipped, instrumental magnitudes, so the detected
+brightness order can differ from the order used when the index was
+built.  By emitting all permutations and grouping them by a shared
+\texttt{quad\_id}, we can later retain only the ordering with the
+highest nearest-neighbour similarity and recover a valid match.
+
+\subsection{Embedding network}\label{sec:model}
+
+The feature vector is mapped to a 32-dimensional embedding by a small
+MLP, \texttt{QuadEmbedder}:
+\[
+\mathbb{R}^{24} \xrightarrow{128}
+\xrightarrow{128}
+\xrightarrow{64}
+\xrightarrow{32}
+\longrightarrow
+\mathbf{z}/\lVert\mathbf{z}\rVert_2.
+\]
+Each hidden layer is a \texttt{Linear} followed by \texttt{BatchNorm1d}
+and \texttt{ReLU}.  The final layer is L2-normalized so that inner
+products equal cosine similarities --- this is what allows us to use
+\texttt{IndexFlatIP}/\texttt{IndexIVFFlat} inner-product indices from
+FAISS directly.  During training the input features are additionally
+regularized by Gaussian noise ($\sigma = 0.05$) and dropout ($p = 0.1$)
+applied before the first linear layer; these are disabled at inference
+via the standard \texttt{train()}/\texttt{eval()} distinction.
+
+\subsection{Metric learning}\label{sec:training}
+
+Training uses NT-Xent (SimCLR)~\citep{Chen2020} on pairs of views of
+the same physical asterism.  For a batch of $N$ pairs
+$(\mathbf{z}^a_i, \mathbf{z}^b_i)$ we concatenate into a $2N$-row
+similarity matrix $S_{ij} = \mathbf{z}_i \cdot \mathbf{z}_j / \tau$,
+mask out the diagonal, and compute cross-entropy with labels pointing
+to the positive partner:
+\[
+\mathcal{L} = -\frac{1}{2N}\sum_{i=1}^{2N}
+\log\frac{\exp(S_{i,\pi(i)})}{\sum_{j \neq i}\exp(S_{ij})},
+\]
+where $\pi$ pairs row $i < N$ to row $N + i$ and vice versa.  The
+temperature $\tau$ is linearly annealed from 0.15 to 0.04 over training
+so that coarse structure is learned first and finer distinctions are
+forced later.
+
+An optional hard-negative-mining mask suppresses the easiest negatives
+(those with similarity below the $k$-th largest per-row value) once the
+model is past a 20\% warmup; this concentrates gradient on the
+confusable pairs.  The ramp from 0 to a configurable target fraction
+(default 50\%) is important: hard mining from scratch prevents the
+coarse structure from forming at all.
+
+Training pairs are generated on-the-fly from the HYG v4.2
+catalog~\citep{HYG} via \texttt{\_generate\_scene\_pairs}.  Each
+scene draws a random $(RA, DEC, \text{roll}, FOV)$ with FOV log-uniform
+on $[15^\circ, 90^\circ]$ and projects the catalog through the camera
+model of Section~\ref{sec:camera}.  A second camera is then sampled for
+the \emph{same} pointing with fully random roll, $\pm 20\%$ FOV
+perturbation, stronger Brown-Conrady distortion scaled by
+FOV ($\sigma_{k_1} = 0.08 \cdot FOV/90^\circ$,
+$\sigma_{k_2} = 0.015 \cdot FOV/90^\circ$), positional jitter of up to
+5\,px, and Gaussian magnitude noise of $\pm 0.3$\,mag.  Quads are
+matched across the two views by the sorted tuple of Hipparcos
+identifiers, guaranteeing that every returned pair is a genuine
+positive.  With probability 0.3 view B's feature vector is
+\emph{reflected} by negating the $y$-coordinates in the canonical
+frame --- this teaches the network to collapse the residual reflection
+ambiguity that canonicalization does not kill.  With probability 0.5
+view B is canonicalized with a random (rather than brightness-induced)
+permutation of its stars, matching the permutation augmentation used at
+query time.
+
+Training runs for 30 epochs of 50\,000 pairs per epoch at batch size
+2048, with AdamW ($lr = 10^{-3}$, weight decay $10^{-4}$) and a cosine
+learning-rate schedule.  Pair generation is parallelized across
+processes via a \texttt{ProcessPoolExecutor} for throughput.
+
+\subsection{Camera model}\label{sec:camera}
+
+The forward camera model maps equatorial coordinates to pixel
+coordinates.  RA/DEC are first mapped to unit vectors on the celestial
+sphere; a rotation matrix $R_\mathrm{roll} R_\mathrm{dec} R_\mathrm{ra}$
+brings the boresight to $+Z$ and applies the camera roll.  Stars in
+front of the camera ($Z > 0$) are projected gnomonically,
+$(X/Z, Y/Z)$, then passed through a Brown-Conrady radial distortion,
+$(x, y) \mapsto (x(1 + k_1 r^2 + k_2 r^4), y(1 + k_1 r^2 + k_2 r^4))$,
+and finally mapped to pixels via the focal length
+$f = (W/2)/\tan(FOV/2)$.  The inverse problem --- pixels to
+tangent-plane coordinates --- is handled implicitly by the affine fit
+described in Section~\ref{sec:refinement}.
+
+\subsection{Sky index}\label{sec:index}
+
+Offline we build a FAISS index covering the full celestial sphere.
+Tile centres are generated on a roughly equal-area grid: at each
+declination band the number of RA divisions is $\max(1,
+\lfloor 2\pi \cos\delta / s \rfloor)$ for spacing $s$, which gives
+approximately uniform sky coverage without resorting to HEALPix.
+The default spacing is $5^\circ$.
+
+Because the embedding is scale-invariant but the projection of a given
+catalog region onto a synthetic image is not, each tile centre is
+rendered at multiple FOV scales: 5, 9, 16, 28, 50, and 80 degrees.  At
+each (tile, FOV) combination, catalog stars brighter than magnitude 6.5
+are projected through a zero-roll, zero-distortion camera pointed at
+the tile centre and the top 15 are used to enumerate all
+$\binom{15}{4} = 1365$ quads.  Each quad's 24-dim feature vector is
+embedded through the trained network and stored together with:
+\begin{itemize}\setlength\itemsep{0pt}
+\item the four Hipparcos identifiers (\texttt{hip\_ids}),
+\item the tile centre $(RA, DEC)$ that served as the vote target,
+\item the quad's sky centroid computed as the mean catalog position,
+\item the tile index.
+\end{itemize}
+The full set of $\sim 10^6$--$10^7$ embeddings is written to a FAISS
+\texttt{IndexFlatIP} (exact inner product) when fewer than $500{,}000$
+vectors, else to an \texttt{IndexIVFFlat} with
+$n_\mathrm{cells} = \min(\sqrt{N}, 4096)$ and
+$\mathrm{nprobe} = \min(32, n_\mathrm{cells}/4)$.  Metadata is saved
+alongside in a compressed \texttt{.npz}.  Deduplication is
+deliberately \emph{not} applied: the same set of four HIPs observed
+from two different tile centres is kept twice so that the quad votes
+for each tile it is visible from, which is essential for the voting
+step to accumulate consistent evidence.
+
+\subsection{Online solve}\label{sec:solve}
+
+Given a list of detected stars, the solver begins with an
+outlier-brightness filter (\texttt{\_filter\_outlier\_bright}): if any
+of the top-5 brightest detections is more than $\sigma = 2.5$ standard
+deviations brighter than the distribution of ranks 5--25, it is
+dropped as a likely planet, satellite, or saturated artifact.  Such a
+detection would otherwise consume roughly 27\% of the quad budget
+($\binom{14}{3}/\binom{15}{4}$) on quads that cannot match anything in
+the catalog.
+
+The surviving detections are expanded into 24 feature vectors per
+underlying quad via \texttt{extract\_features\_batch\_all\_perms}.
+All feature vectors are embedded in a single forward pass, renormalized
+for numerical safety, and queried against the sky index with $k = 20$.
+For each \texttt{quad\_id} we keep the one permutation whose top-1
+cosine similarity is highest; that is the ordering most consistent with
+the catalog's brightness ranking.
+
+\paragraph{Consensus filtering.}  Each surviving quad emits up to four
+$(\text{detected index} \to \text{catalog HIP})$ assignments from its
+top-1 neighbour.  Across all quads we count, for each detected index,
+the plurality HIP assignment.  Quads all of whose four assignments
+agree with the per-detection plurality are retained; the rest are
+discarded.  This is a cheap but powerful heuristic: a quad whose
+neighbour in embedding space disagrees with the rest of the image on
+even one star identity is almost always a coincidence.  If the
+surviving set becomes too small ($< 3$), the solver falls back to the
+unfiltered set.
+
+\paragraph{Tile voting.}  All $k$ neighbours of each consistent quad
+cast weighted votes for their associated tile index, with weight equal
+to the (clipped) cosine similarity.  Vote counts are then \emph{merged}
+across neighbouring tile centres: for each pair of tiles within a
+great-circle radius of $7^\circ$ we add their scores, collapsing the
+votes that straddle tile boundaries.  The top-ranked merged tiles
+become candidate pointings.  A confidence score is recorded as the
+ratio of the peak tile score to the median score of the remainder ---
+genuine solves produce a sharp peak ($\gg 1$); random accumulation on
+unsolvable images yields a flat distribution ($\sim 1$).
+
+\subsection{Refinement}\label{sec:refinement}
+
+For each candidate tile we fit an affine map from pixel coordinates to
+gnomonic tangent-plane coordinates centred on the tile.  Using the
+consensus correspondences $\{(\mathbf{p}_i, \mathbf{s}_i)\}$, catalog
+equatorial coordinates are converted to local tangent-plane
+coordinates $(\xi_i, \eta_i)$:
+\begin{align*}
+D_i &= \sin\delta_0 \sin\delta_i + \cos\delta_0 \cos\delta_i \cos(\alpha_i - \alpha_0),\\
+\xi_i &= \frac{\cos\delta_i \sin(\alpha_i - \alpha_0)}{D_i},\\
+\eta_i &= \frac{\sin\delta_i \cos\delta_0 - \cos\delta_i \sin\delta_0 \cos(\alpha_i - \alpha_0)}{D_i}.
+\end{align*}
+We then seek affine coefficients $(a, b, c)$ and $(d, e, f)$ such that
+$\xi_i \approx a x_i + b y_i + c$ and
+$\eta_i \approx d x_i + e y_i + f$.
+
+Because some consensus assignments are wrong (planets, non-catalog
+detections, near-duplicate HIPs), the fit is wrapped in
+RANSAC~\citep{Fischler1981}.  Up to 200 random 3-point minimal
+samples are drawn; for each, the two affine maps are solved exactly
+by least squares and the remaining points are tested against an
+inlier threshold of 0.05 radians on the tangent plane.  The model with
+the most inliers is kept; a final least-squares refit is performed on
+the full inlier set.  The image centre $(W/2, H/2)$ is projected
+through the fitted affine to recover the boresight
+$(\alpha^*, \delta^*)$ via the inverse gnomonic transform:
+\begin{align*}
+\rho &= \sqrt{\xi_c^2 + \eta_c^2}, \quad c = \arctan\rho,\\
+\delta^* &= \arcsin(\cos c \sin\delta_0 + \eta_c \sin c \cos\delta_0 / \rho),\\
+\alpha^* &= \alpha_0 + \arctan2(\xi_c \sin c,\; \rho \cos\delta_0 \cos c - \eta_c \sin\delta_0 \sin c).
+\end{align*}
+
+The horizontal FOV is recovered from the Jacobian of the pixel-to-
+tangent map: the pixel scale in $x$ is
+$s_x = \sqrt{a^2 + d^2}$ radians per pixel, giving
+$FOV = 2 \arctan(s_x W / 2)$.  A solve is declared successful when
+the inlier count is at least 5, the recovered FOV lies within
+$[3^\circ, 120^\circ]$, and the tangent-plane residual is below 0.05
+radians.  Candidate tiles are scored by (inlier count, $-$residual)
+lexicographically; this ordering is important because a 3-point
+affine is always exact and so residual alone favours degenerate fits.
+
+\paragraph{Magnitude jitter retries.}  Particularly in saturated real
+images, even the all-permutations feature emission can fail if too
+many bright detections have identical instrumental magnitudes, because
+the brightness-induced ordering that anchors the rotation step of
+canonicalization becomes unstable.  The top-level \texttt{solve()}
+therefore supports $n_\mathrm{trials}$ retries, each with Gaussian
+noise of configurable std added to magnitudes, and returns the best
+result by (success, consensus size, $-$residual).
+
+\section{Conclusion}
+
+\texttt{starsight} demonstrates that the classical quad-based
+plate-solving pipeline can be upgraded by replacing the geometric hash
+with a learned embedding without giving up the robustness of
+vote-based retrieval or the precision of least-squares refinement.  A
+scale-invariant canonicalization, a 128-wide MLP trained with NT-Xent
+on synthetic camera pairs, a multi-FOV FAISS index, consensus
+filtering, and RANSAC-regularised tangent-plane refinement together
+form a compact pipeline that is end-to-end differentiable where it
+benefits, and exact where it must be.
+
+\begin{thebibliography}{9}
+\bibitem[Chen et al., 2020]{Chen2020}
+Chen, T., Kornblith, S., Norouzi, M. and Hinton, G.
+\emph{A simple framework for contrastive learning of visual representations.}
+ICML, 2020.
+
+\bibitem[Fischler and Bolles, 1981]{Fischler1981}
+Fischler, M.A. and Bolles, R.C.
+\emph{Random sample consensus: a paradigm for model fitting with applications to image analysis and automated cartography.}
+CACM, 24(6), 1981.
+
+\bibitem[HYG, 2024]{HYG}
+Nash, D.
+\emph{The HYG Database v4.2.}
+\url{https://codeberg.org/astronexus/hyg}, 2024.
+
+\bibitem[Lang et al., 2010]{Lang2010}
+Lang, D., Hogg, D.W., Mierle, K., Blanton, M. and Roweis, S.
+\emph{Astrometry.net: Blind astrometric calibration of arbitrary astronomical images.}
+AJ, 139(5), 2010.
+\end{thebibliography}
+
+\end{document}
