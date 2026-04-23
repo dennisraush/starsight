@@ -10,9 +10,10 @@ eval_out/
 models/*.pt
 *.pt
 
-# Built sky indices (rebuild locally — too large for GitHub)
-sky_index*.faiss
-sky_index*.npz
+# Built indices and reference index files (rebuild locally — never commit)
+*.faiss
+*.npz
+*.fits
 *.xyls
 
 # Claude Code local settings
