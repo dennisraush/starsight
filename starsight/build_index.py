@@ -166,8 +166,9 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
     n_jobs = len(tiles) * len(fov_scales)
     print(f"  {len(tiles)} tile centers × {len(fov_scales)} FOV scales ({', '.join(f'{f}°' for f in fov_scales)}) = {n_jobs} projections")
 
-    # Enumerate quads from each tile at each FOV scale
-    all_features = []    # list of (Q, 24) arrays
+    # Enumerate quads and embed inline (per tile) to avoid holding the
+    # full (N, 24) feature array in memory alongside the (N, 32) embeddings.
+    all_embeddings = []  # list of (Q, 32) arrays
     all_hip_ids = []     # list of (Q, 4) arrays
     all_tile_ids = []    # list of (Q,) arrays
     all_ra = []          # list of (Q,) arrays  — tile center RA
@@ -179,7 +180,17 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
 
     rng = np.random.default_rng(42)
 
+    def embed(features: np.ndarray) -> np.ndarray:
+        out = np.empty((len(features), config.embed_dim), dtype=np.float32)
+        with torch.no_grad():
+            for start in range(0, len(features), config.batch_size):
+                end = min(start + config.batch_size, len(features))
+                batch = torch.from_numpy(features[start:end]).to(device)
+                out[start:end] = model(batch).cpu().numpy()
+        return out
+
     t0 = time.time()
+    t_embed = 0.0
     job = 0
     for tile_idx, (ra, dec) in enumerate(tiles):
         for fov_deg in fov_scales:
@@ -214,27 +225,33 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
             if len(features) == 0:
                 continue
 
+            # Embed immediately and discard features.
+            te = time.time()
+            emb = embed(features)
+            t_embed += time.time() - te
+            del features
+
             # Store tile center as the primary vote target.
-            ra_arr = np.full(len(features), ra, dtype=np.float32)
-            dec_arr = np.full(len(features), dec, dtype=np.float32)
+            ra_arr = np.full(len(emb), ra, dtype=np.float32)
+            dec_arr = np.full(len(emb), dec, dtype=np.float32)
 
             # Also store quad sky centroids for fine refinement.
-            qra = np.empty(len(features), dtype=np.float32)
-            qdec = np.empty(len(features), dtype=np.float32)
-            for i in range(len(features)):
+            qra = np.empty(len(emb), dtype=np.float32)
+            qdec = np.empty(len(emb), dtype=np.float32)
+            for i in range(len(emb)):
                 qra[i], qdec[i] = _quad_sky_centroid(
                     hip_ids[i], hip_to_idx, catalog.stars,
                 )
 
-            all_features.append(features)
+            all_embeddings.append(emb)
             all_hip_ids.append(hip_ids)
-            all_tile_ids.append(np.full(len(features), tile_idx, dtype=np.int32))
+            all_tile_ids.append(np.full(len(emb), tile_idx, dtype=np.int32))
             all_ra.append(ra_arr)
             all_dec.append(dec_arr)
             all_quad_ra.append(qra)
             all_quad_dec.append(qdec)
 
-            total_quads += len(features)
+            total_quads += len(emb)
             tiles_with_quads += 1
 
         # Progress per tile (covers all FOV scales)
@@ -243,45 +260,40 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
             print(
                 f"  Tile {tile_idx + 1}/{len(tiles)} | "
                 f"quads so far: {total_quads:,} | "
+                f"embed={t_embed:.1f}s | "
                 f"{elapsed:.1f}s"
             )
 
     enum_time = time.time() - t0
-    print(f"\nEnumeration done: {total_quads:,} quads from {tiles_with_quads} tile/scale combos in {enum_time:.1f}s")
+    print(f"\nEnumeration+embedding done: {total_quads:,} quads from {tiles_with_quads} tile/scale combos in {enum_time:.1f}s (embed={t_embed:.1f}s)")
 
     if total_quads == 0:
         raise RuntimeError("No quads generated — check mag_limit and tile_fov_deg")
 
-    # Concatenate all arrays
-    features_all = np.concatenate(all_features, axis=0)   # (N, 24)
-    hip_ids_all = np.concatenate(all_hip_ids, axis=0)     # (N, 4)
-    tile_ids_all = np.concatenate(all_tile_ids, axis=0)   # (N,)
-    ra_all = np.concatenate(all_ra, axis=0)               # (N,) tile center
-    dec_all = np.concatenate(all_dec, axis=0)              # (N,) tile center
-    quad_ra_all = np.concatenate(all_quad_ra, axis=0)      # (N,) quad centroid
-    quad_dec_all = np.concatenate(all_quad_dec, axis=0)    # (N,) quad centroid
+    # Pre-allocate and concatenate into the final arrays, freeing the per-tile
+    # lists piece by piece so we don't briefly double memory via np.concatenate.
+    def _concat_and_free(parts: list[np.ndarray], dtype) -> np.ndarray:
+        total = sum(len(p) for p in parts)
+        shape = (total,) + parts[0].shape[1:]
+        out = np.empty(shape, dtype=dtype)
+        offset = 0
+        while parts:
+            p = parts.pop(0)
+            out[offset:offset + len(p)] = p
+            offset += len(p)
+        return out
+
+    embeddings = _concat_and_free(all_embeddings, np.float32)  # (N, 32)
+    hip_ids_all = _concat_and_free(all_hip_ids, np.int32)      # (N, 4)
+    tile_ids_all = _concat_and_free(all_tile_ids, np.int32)    # (N,)
+    ra_all = _concat_and_free(all_ra, np.float32)              # (N,) tile center
+    dec_all = _concat_and_free(all_dec, np.float32)            # (N,) tile center
+    quad_ra_all = _concat_and_free(all_quad_ra, np.float32)    # (N,) quad centroid
+    quad_dec_all = _concat_and_free(all_quad_dec, np.float32)  # (N,) quad centroid
 
     # No deduplication: keep all (quad, tile) pairs so that each quad
-    # votes for the tile center it was actually observed from.  Overlapping
-    # tiles mean the same quad appears multiple times, each with its correct
-    # tile center — this gives the voting step many coherent votes for the
-    # right tile.
-    print(f"  {len(features_all):,} total quads (no dedup — each votes for its tile center)")
-
-    # Compute embeddings in batches
-    print(f"\nComputing embeddings ({len(features_all):,} quads, batch_size={config.batch_size})...")
-    t1 = time.time()
-    embeddings = np.empty((len(features_all), config.embed_dim), dtype=np.float32)
-
-    with torch.no_grad():
-        for start in range(0, len(features_all), config.batch_size):
-            end = min(start + config.batch_size, len(features_all))
-            batch = torch.from_numpy(features_all[start:end]).to(device)
-            emb = model(batch).cpu().numpy()
-            embeddings[start:end] = emb
-
-    embed_time = time.time() - t1
-    print(f"  Embedded in {embed_time:.1f}s")
+    # votes for the tile center it was actually observed from.
+    print(f"  {len(embeddings):,} total quads (no dedup — each votes for its tile center)")
 
     # Verify embeddings are L2-normalized
     norms = np.linalg.norm(embeddings, axis=1)
@@ -301,8 +313,20 @@ def build_index(catalog: parse.StarCatalog, config: IndexConfig | None = None) -
         n_cells = min(int(math.sqrt(n_vectors)), 4096)
         quantizer = faiss.IndexFlatIP(config.embed_dim)
         index = faiss.IndexIVFFlat(quantizer, config.embed_dim, n_cells, faiss.METRIC_INNER_PRODUCT)
-        index.train(embeddings)
-        index.add(embeddings)
+        # Train on a random subsample — faiss recommends ~30-256 points per cell.
+        train_size = min(n_vectors, max(n_cells * 64, 200_000))
+        if train_size < n_vectors:
+            sample_idx = np.random.default_rng(0).choice(n_vectors, size=train_size, replace=False)
+            train_vecs = np.ascontiguousarray(embeddings[sample_idx])
+            index.train(train_vecs)
+            del train_vecs, sample_idx
+        else:
+            index.train(embeddings)
+        # Add in chunks to limit peak memory during copy into IVF inverted lists.
+        add_chunk = 1_000_000
+        for start in range(0, n_vectors, add_chunk):
+            end = min(start + add_chunk, n_vectors)
+            index.add(np.ascontiguousarray(embeddings[start:end]))
         index.nprobe = min(32, n_cells // 4)
         print(f"  IndexIVFFlat: {index.ntotal:,} vectors, {config.embed_dim}-dim, "
               f"{n_cells} cells, nprobe={index.nprobe}")
